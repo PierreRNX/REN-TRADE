@@ -1,0 +1,3203 @@
+# -*- coding: utf-8 -*-
+# =============================================================================
+# ALPHA HYBRID ADAPTIVE MAX — FUND/PEA EDITION v16 HYBRID ULTRA
+# End-to-end ready / no patch / no split
+#
+# v16 = v15 ULTRA + LightGBM Hybrid Meta-Ensemble
+#
+# Intègre :
+# - GRU + TCN + Transformer avec MC Dropout
+# - LightGBM baggé par horizon
+# - Blend NN/LGBM pondéré par IC validation
+# - Pénalité de désaccord entre NN et LGBM
+# - Normalisation cross-sectionnelle instantanée quotidienne
+# - FracDiff Numba
+# - future maxDD Numba
+# - build_sequences Numba
+# - Yahoo chunked + cache parquet + fallback
+# - Backtest vectorisé
+#
+# Artefacts :
+# - predictions_test_df_mc.csv
+# - predictions_test_df_hybrid.csv
+# - rankings_latest_H20/H60/H120/H252.csv
+# - rankings_latest.csv
+# - rankings_latest_WIDE.csv
+# - backtest_equity.csv
+# - backtest_stats.json
+# - holdings_latest.csv
+# - trades_latest.csv
+# - summary.json
+# =============================================================================
+
+import os
+import json
+import math
+import time
+import random
+import logging
+import warnings
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import List, Tuple, Dict, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+warnings.filterwarnings("ignore")
+logging.basicConfig(level=logging.INFO, format="(%(levelname)s) %(message)s")
+
+
+# =============================================================================
+# OPTIONAL DEPENDENCIES
+# =============================================================================
+try:
+    from numba import njit
+    NUMBA_OK = True
+except Exception:
+    NUMBA_OK = False
+
+    def njit(*args, **kwargs):
+        def wrap(f):
+            return f
+        return wrap
+
+
+try:
+    from scipy.stats import norm as _scipy_norm
+    SCIPY_OK = True
+except Exception:
+    SCIPY_OK = False
+    _scipy_norm = None
+
+
+try:
+    import lightgbm as lgb
+    LGBM_OK = True
+except Exception:
+    LGBM_OK = False
+    lgb = None
+
+
+# =============================================================================
+# TORCH / REPRO
+# =============================================================================
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+
+import torch
+from torch import nn
+from torch.utils.data import Dataset, DataLoader, Subset
+from torch.cuda.amp import autocast, GradScaler
+
+torch.manual_seed(SEED)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+try:
+    torch.use_deterministic_algorithms(True, warn_only=True)
+except Exception:
+    pass
+
+torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))
+
+
+# =============================================================================
+# CONFIG
+# =============================================================================
+@dataclass
+class CFG:
+    # I/O
+    tickers_csv: str = "tickers.csv"
+    sectors_cache: str = "sectors_cache.csv"
+    marketcap_cache: str = "marketcap_cache.csv"
+    cache_dir: str = "cache_yf"
+    output_dir: str = "outputs_fund_pea_v16_hybrid"
+
+    # Data
+    lookback: int = 60
+    horizons: Tuple[int, ...] = (20, 60, 120, 252)
+    target_h: int = 60
+    start_years: int = 5
+    freeze_to_yesterday: bool = True
+
+    # Universe
+    enable_precheck: bool = True
+    min_points: int = 400
+    coverage_tolerance_days: int = 14
+
+    # Yahoo perf
+    yf_chunk_size: int = 120
+    yf_retry: int = 2
+    yf_pause_s: float = 0.15
+    yf_max_workers: int = 8
+
+    # Model NN
+    dropout: float = 0.20
+    emb_dim_ticker: int = 12
+    emb_dim_sector: int = 6
+    hidden1: int = 96
+    hidden2: int = 64
+    max_epochs: int = 35
+    batch_size: int = 256
+    lr: float = 3e-4
+    weight_decay: float = 1e-4
+    grad_clip: float = 1.0
+
+    # Multi-task
+    mt_lambda_vol: float = 0.20
+    mt_lambda_dd: float = 0.80
+    mt_lambda_reg: float = 0.15
+
+    # NN Ensemble / MC
+    ensemble_n_gru: int = 5
+    ensemble_n_tcn: int = 5
+    ensemble_n_tf: int = 5
+    ensemble_finetune_epochs: int = 1
+    ensemble_finetune_lr: float = 1e-4
+    mc_samples: int = 8
+
+    # LightGBM hybrid
+    enable_lgbm: bool = True
+    lgbm_bag_seeds: Tuple[int, ...] = (101, 202, 303, 404, 505)
+    lgbm_num_leaves: int = 31
+    lgbm_learning_rate: float = 0.035
+    lgbm_n_estimators: int = 650
+    lgbm_subsample: float = 0.85
+    lgbm_colsample_bytree: float = 0.85
+    lgbm_min_child_samples: int = 25
+    lgbm_reg_alpha: float = 0.10
+    lgbm_reg_lambda: float = 0.30
+    lgbm_include_ticker_id: bool = False
+    hybrid_disagreement_k: float = 0.75
+    hybrid_weight_beta: float = 20.0
+    hybrid_weight_floor: float = 0.05
+
+    # Safety / investability filters — v16.1 guardrails
+    min_adv20_eur_rank: float = 100_000.0
+    min_adv20_eur_backtest: float = 250_000.0
+    max_hist_dd_abs_rank: float = 90.0
+    max_hist_dd_abs_backtest: float = 85.0
+
+    # Prediction safety by horizon, in percentage points
+    pred_clip_pct_H20: float = 25.0
+    pred_clip_pct_H60: float = 40.0
+    pred_clip_pct_H120: float = 70.0
+    pred_clip_pct_H252: float = 120.0
+
+    min_incert_pct_H20: float = 1.0
+    min_incert_pct_H60: float = 2.0
+    min_incert_pct_H120: float = 3.0
+    min_incert_pct_H252: float = 5.0
+
+    max_disagreement_pct_H20: float = 40.0
+    max_disagreement_pct_H60: float = 80.0
+    max_disagreement_pct_H120: float = 150.0
+    max_disagreement_pct_H252: float = 250.0
+
+    # Price data sanity for Yahoo anomalies / split glitches / penny stocks
+    max_abs_daily_ret: float = 0.75
+    min_price_eur: float = 0.20
+    min_price_valid_ratio: float = 0.80
+
+    # Backtest safety
+    max_weight_single_name_runtime: float = 0.05
+
+    # Arch weighting
+    arch_weight_enable: bool = True
+    arch_weight_beta: float = 8.0
+    arch_weight_floor: float = 0.10
+
+    # Macro / stress
+    enable_macro: bool = True
+    macro_symbols: Dict[str, str] = field(default_factory=lambda: {
+        "BZ=F": "BRENT",
+        "GC=F": "GOLD",
+        "DX-Y.NYB": "DXY",
+        "EURUSD=X": "EURUSD",
+        "^VIX": "VIX",
+    })
+    stress_use_vix: bool = True
+    stress_w_vol: float = 0.60
+    stress_w_skew: float = 0.40
+    stress_w_vix: float = 0.20
+    stress_win: int = 20
+    stress_norm_win: int = 504
+
+    # Robust clip
+    clip_q_lo: float = 0.01
+    clip_q_hi: float = 0.99
+
+    # FracDiff
+    fd_d: float = 0.50
+    fd_threshold: float = 1e-4
+
+    # Cache integrity
+    cache_nan_max_pct: float = 0.05
+    cache_start_tolerance_days: int = 7
+
+    # DD probability
+    dd_threshold_for_prob_byH: Dict[int, float] = field(default_factory=lambda: {
+        20: 0.10,
+        60: 0.12,
+        120: 0.15,
+        252: 0.25,
+    })
+
+    # Score weights
+    final_weights_normal: Tuple[float, float, float] = (0.15, 0.35, 0.50)
+    final_weights_stress: Tuple[float, float, float] = (0.25, 0.40, 0.35)
+
+    # Score coefficients
+    alpha_k_pred: float = 1.20
+    alpha_k_incert: float = 0.35
+    alpha_k_sharpe: float = 0.25
+    alpha_k_dd: float = 0.15
+    alpha_convex_pow: float = 0.50
+
+    # Liquidity
+    liquidity_quantile_exclude: float = 0.20
+
+    # Portfolio caps
+    title_cap: float = 0.05
+    sector_cap: float = 0.25
+
+    # Backtest
+    backtest_enabled: bool = True
+    backtest_topK: int = 50
+    backtest_rebalance_every_n_months: int = 2
+    backtest_use_qp: bool = True
+    backtest_min_names: int = 20
+
+    # Costs
+    backtest_tc_bps: float = 10.0
+    impact_k_bps: float = 8.0
+    impact_min_adv_eur: float = 2e6
+    portfolio_notional_eur: float = 100000.0
+
+    # Exposure scaling
+    backtest_stress_scale: bool = True
+    backtest_stress_scale_1: float = 0.85
+    backtest_stress_scale_2: float = 0.65
+
+    # Risk metrics
+    risk_metrics_mode: str = "upto_dt"
+
+    # Size enrichment
+    marketcap_max_workers: int = 8
+    cap_small_max: float = 1e9
+    cap_mid_max: float = 10e9
+    size_q_small: float = 0.33
+    size_q_mid: float = 0.66
+
+    # Perf
+    use_amp: bool = True
+    dataloader_num_workers: int = 0
+    prefetch_factor: int = 2
+
+
+cfg = CFG()
+os.makedirs(cfg.output_dir, exist_ok=True)
+os.makedirs(cfg.cache_dir, exist_ok=True)
+
+MKT_PRIMARY = "^STOXX50E"
+MKT_FALLBACK = "SX5T.Z"
+
+
+# =============================================================================
+# BASIC UTILS
+# =============================================================================
+def _safe(s: str) -> str:
+    return str(s).replace("^", "_").replace("/", "_").replace(" ", "_").replace(":", "_")
+
+
+def read_tickers(path: str) -> List[str]:
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{path} introuvable.")
+
+    tks = []
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            s = line.strip()
+            if not s or "ticker" in s.lower():
+                continue
+            s = s.replace('"', "").split(",")[0].split(";")[0].strip()
+            if s:
+                tks.append(s.upper())
+
+    return list(pd.Series(tks).dropna().unique())
+
+
+def _cache_valid(df: pd.DataFrame, start_d: date, end_d: date, col: str) -> bool:
+    if df is None or df.empty or col not in df.columns:
+        return False
+
+    try:
+        idx = pd.to_datetime(df.index)
+        cached_start = idx.min().date()
+        cached_end = idx.max().date()
+    except Exception:
+        return False
+
+    if cached_end < (end_d - timedelta(days=3)):
+        return False
+
+    if cached_start > (start_d + timedelta(days=int(cfg.cache_start_tolerance_days))):
+        return False
+
+    try:
+        if df[col].isna().mean() > float(cfg.cache_nan_max_pct):
+            return False
+    except Exception:
+        return False
+
+    return True
+
+
+def _as_series(x, idx: pd.DatetimeIndex) -> pd.Series:
+    idx = pd.DatetimeIndex(pd.to_datetime(idx))
+
+    if isinstance(x, pd.DataFrame):
+        if x.shape[1] == 0:
+            return pd.Series(index=idx, dtype=float)
+        x = x.iloc[:, 0]
+
+    if isinstance(x, pd.Series):
+        s = x.copy()
+        s.index = pd.to_datetime(s.index)
+        return pd.to_numeric(s, errors="coerce").reindex(idx)
+
+    try:
+        if np.isscalar(x):
+            s = pd.Series([float(x)], index=idx[:1])
+            return s.reindex(idx)
+
+        arr = np.asarray(x, dtype=float)
+        if arr.ndim == 0:
+            s = pd.Series([float(arr)], index=idx[:1])
+            return s.reindex(idx)
+
+        n = min(len(arr), len(idx))
+        s = pd.Series(arr[:n], index=idx[:n])
+        return s.reindex(idx)
+    except Exception:
+        return pd.Series(index=idx, dtype=float)
+
+
+# =============================================================================
+# YAHOO / CACHE
+# =============================================================================
+def _save_ohlcv_cache(ticker: str, df: pd.DataFrame):
+    p = os.path.join(cfg.cache_dir, f"{_safe(ticker)}_ohlcv.parquet")
+    try:
+        df.to_parquet(p)
+    except Exception:
+        pass
+
+
+def yf_series(symbol: str, start_d: date, end_d: date, col: str = "Close") -> pd.Series:
+    p = os.path.join(cfg.cache_dir, f"S_{_safe(symbol)}.parquet")
+
+    if os.path.exists(p):
+        try:
+            d = pd.read_parquet(p)
+            if _cache_valid(d, start_d, end_d, col):
+                return pd.to_numeric(d[col], errors="coerce").astype(float)
+        except Exception:
+            pass
+
+    try:
+        raw = yf.download(
+            symbol,
+            start=start_d,
+            end=end_d,
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
+        )
+    except Exception:
+        return pd.Series(dtype=float)
+
+    if raw is None or raw.empty:
+        return pd.Series(dtype=float)
+
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = [c[0] if isinstance(c, tuple) else c for c in raw.columns]
+
+    s = None
+    for c in (col, "Adj Close", "close", "adjclose"):
+        if c in raw.columns:
+            idx = pd.to_datetime(raw.index)
+            s = _as_series(raw[c], idx).ffill().dropna()
+            break
+
+    if s is None:
+        return pd.Series(dtype=float)
+
+    try:
+        pd.DataFrame({col: s}).to_parquet(p)
+    except Exception:
+        pass
+
+    return s
+
+
+def load_ohlcv_yf(ticker: str, start_d: date, end_d: date) -> pd.DataFrame:
+    p = os.path.join(cfg.cache_dir, f"{_safe(ticker)}_ohlcv.parquet")
+
+    if os.path.exists(p):
+        try:
+            d = pd.read_parquet(p)
+            if _cache_valid(d, start_d, end_d, "Close"):
+                out = d[["Close", "Volume"]].copy()
+                out["Close"] = pd.to_numeric(out["Close"], errors="coerce")
+                out["Volume"] = pd.to_numeric(out["Volume"], errors="coerce").fillna(0.0)
+                out = out.dropna(subset=["Close"])
+                out = out[~out.index.duplicated(keep="last")]
+                return out
+        except Exception:
+            pass
+
+    try:
+        raw = yf.download(
+            ticker,
+            start=start_d,
+            end=end_d,
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
+        )
+    except Exception:
+        return pd.DataFrame(columns=["Close", "Volume"])
+
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=["Close", "Volume"])
+
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = [c[0] if isinstance(c, tuple) else c for c in raw.columns]
+
+    idx = pd.to_datetime(raw.index)
+    close = None
+
+    for c in ("Close", "Adj Close", "close", "adjclose"):
+        if c in raw.columns:
+            close = raw[c]
+            break
+
+    if close is None:
+        return pd.DataFrame(columns=["Close", "Volume"])
+
+    vol = raw["Volume"] if "Volume" in raw.columns else pd.Series(index=idx, dtype=float)
+
+    df = pd.DataFrame(index=idx)
+    df["Close"] = pd.to_numeric(_as_series(close, idx), errors="coerce").ffill()
+    df["Volume"] = pd.to_numeric(_as_series(vol, idx), errors="coerce").fillna(0.0)
+    df = df[~df.index.duplicated(keep="last")]
+    df = df.dropna(subset=["Close"])
+
+    _save_ohlcv_cache(ticker, df)
+
+    return df
+
+
+def _split_chunks(lst: List[str], n: int) -> List[List[str]]:
+    return [lst[i:i + n] for i in range(0, len(lst), n)]
+
+
+def _parse_yf_multi_download(raw: pd.DataFrame, tickers: List[str]) -> Dict[str, pd.DataFrame]:
+    out = {}
+
+    if raw is None or raw.empty:
+        return out
+
+    if not isinstance(raw.columns, pd.MultiIndex):
+        if len(tickers) == 1:
+            tk = tickers[0]
+            idx = pd.to_datetime(raw.index)
+            close_col = "Close" if "Close" in raw.columns else ("Adj Close" if "Adj Close" in raw.columns else None)
+
+            if close_col:
+                df = pd.DataFrame(index=idx)
+                df["Close"] = pd.to_numeric(_as_series(raw[close_col], idx), errors="coerce").ffill()
+                vol = raw["Volume"] if "Volume" in raw.columns else pd.Series(index=idx, dtype=float)
+                df["Volume"] = pd.to_numeric(_as_series(vol, idx), errors="coerce").fillna(0.0)
+                df = df.dropna(subset=["Close"])
+                df = df[~df.index.duplicated(keep="last")]
+                out[tk] = df
+        return out
+
+    level0 = set(raw.columns.get_level_values(0))
+
+    for tk in tickers:
+        try:
+            if tk not in level0:
+                continue
+
+            sub = raw[tk].copy()
+            if sub is None or sub.empty:
+                continue
+
+            idx = pd.to_datetime(sub.index)
+            cols = list(sub.columns)
+            close_col = "Close" if "Close" in cols else ("Adj Close" if "Adj Close" in cols else None)
+
+            if close_col is None:
+                continue
+
+            vol = sub["Volume"] if "Volume" in cols else pd.Series(index=idx, dtype=float)
+
+            df = pd.DataFrame(index=idx)
+            df["Close"] = pd.to_numeric(_as_series(sub[close_col], idx), errors="coerce").ffill()
+            df["Volume"] = pd.to_numeric(_as_series(vol, idx), errors="coerce").fillna(0.0)
+            df = df[~df.index.duplicated(keep="last")]
+            df = df.dropna(subset=["Close"])
+
+            if not df.empty:
+                out[tk] = df
+
+        except Exception:
+            continue
+
+    return out
+
+
+def load_ohlcv_yf_batch_chunked(tickers: List[str], start_d: date, end_d: date) -> Dict[str, pd.DataFrame]:
+    out: Dict[str, pd.DataFrame] = {}
+    missing = []
+
+    for tk in tickers:
+        p = os.path.join(cfg.cache_dir, f"{_safe(tk)}_ohlcv.parquet")
+        loaded = False
+
+        if os.path.exists(p):
+            try:
+                d = pd.read_parquet(p)
+                if _cache_valid(d, start_d, end_d, "Close"):
+                    df = d[["Close", "Volume"]].copy()
+                    df["Close"] = pd.to_numeric(df["Close"], errors="coerce")
+                    df["Volume"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(0.0)
+                    df = df.dropna(subset=["Close"])
+                    df = df[~df.index.duplicated(keep="last")]
+                    if not df.empty:
+                        out[tk] = df
+                        loaded = True
+            except Exception:
+                loaded = False
+
+        if not loaded:
+            missing.append(tk)
+
+    if missing:
+        chunks = _split_chunks(missing, int(cfg.yf_chunk_size))
+        logging.info(f"[yf_chunk] {len(missing)} tickers à télécharger en {len(chunks)} chunks")
+
+        for ci, ch in enumerate(chunks, 1):
+            raw = None
+            ok = False
+
+            for _ in range(cfg.yf_retry + 1):
+                try:
+                    raw = yf.download(
+                        " ".join(ch),
+                        start=start_d,
+                        end=end_d,
+                        interval="1d",
+                        auto_adjust=True,
+                        group_by="ticker",
+                        threads=True,
+                        progress=False,
+                    )
+                    ok = raw is not None and not raw.empty
+                    if ok:
+                        break
+                except Exception:
+                    ok = False
+
+                time.sleep(0.25)
+
+            parsed = _parse_yf_multi_download(raw, ch) if ok else {}
+
+            for tk in ch:
+                if tk in parsed and parsed[tk] is not None and not parsed[tk].empty:
+                    out[tk] = parsed[tk]
+                    _save_ohlcv_cache(tk, parsed[tk])
+                else:
+                    out[tk] = load_ohlcv_yf(tk, start_d, end_d)
+
+            if ci % 5 == 0:
+                time.sleep(float(cfg.yf_pause_s))
+
+    return out
+
+
+def load_ohlcv_yf_batch(tickers: List[str], start_d: date, end_d: date, max_workers: Optional[int] = None) -> Dict[str, pd.DataFrame]:
+    return load_ohlcv_yf_batch_chunked(tickers, start_d, end_d)
+
+
+def load_market_series(start_d: date, end_d: date) -> Tuple[str, pd.Series]:
+    s = yf_series(MKT_PRIMARY, start_d, end_d)
+
+    if s is not None and not s.empty:
+        return MKT_PRIMARY, s
+
+    s = yf_series(MKT_FALLBACK, start_d, end_d)
+
+    if s is not None and not s.empty:
+        return MKT_FALLBACK, s
+
+    raise RuntimeError("Impossible de charger EURO STOXX 50 via Yahoo.")
+
+
+# =============================================================================
+# UNIVERSE / SECTORS / SIZE
+# =============================================================================
+def precheck_universe(tickers: List[str], asof: date) -> List[str]:
+    end = asof
+    start = end - timedelta(days=365 * cfg.start_years + 20)
+
+    batch = load_ohlcv_yf_batch_chunked(tickers, start, end)
+
+    ok = []
+
+    for tk, df in batch.items():
+        if df is None or df.empty or "Close" not in df.columns:
+            continue
+
+        try:
+            s = pd.to_numeric(df["Close"], errors="coerce").asfreq("B").ffill(limit=3).dropna()
+        except Exception:
+            continue
+
+        if s.empty:
+            continue
+
+        if len(s) < int(cfg.min_points):
+            continue
+
+        if (s <= 0).any():
+            continue
+
+        if s.index.min().date() > (start + timedelta(days=cfg.coverage_tolerance_days)):
+            continue
+
+        if s.index.max().date() < (end - timedelta(days=cfg.coverage_tolerance_days)):
+            continue
+
+        ok.append(tk)
+
+    logging.info(f"[precheck] {len(ok)} OK ; {len(tickers) - len(ok)} exclus")
+    return ok
+
+
+ICB_MAP = {
+    "Technology": "TECH",
+    "Information Technology": "TECH",
+    "Industrials": "INDUS",
+    "Financial Services": "FIN",
+    "Financial": "FIN",
+    "Banks": "FIN",
+    "Healthcare": "HEALTH",
+    "Consumer Defensive": "CONSDEF",
+    "Consumer Non-Durables": "CONSDEF",
+    "Consumer Cyclical": "CONSCYC",
+    "Consumer Discretionary": "CONSCYC",
+    "Energy": "ENER",
+    "Utilities": "UTIL",
+    "Basic Materials": "MAT",
+    "Materials": "MAT",
+    "Real Estate": "RE",
+    "Communication Services": "COMMS",
+    "Telecommunication Services": "COMMS",
+}
+
+
+def sector_to_icb(sector_name: str) -> str:
+    if not sector_name or sector_name == "UNKNOWN":
+        return "UNKNOWN"
+
+    for k, v in ICB_MAP.items():
+        if k.lower() in str(sector_name).lower():
+            return v
+
+    return "OTHER"
+
+
+def get_sectors_for_universe(tickers: List[str]) -> Dict[str, str]:
+    out = {}
+
+    if os.path.exists(cfg.sectors_cache):
+        try:
+            dfc = pd.read_csv(cfg.sectors_cache)
+            if {"ticker", "sector"}.issubset(dfc.columns):
+                out.update({str(t).upper(): str(s) for t, s in zip(dfc["ticker"], dfc["sector"])})
+        except Exception:
+            pass
+
+    missing = [t for t in tickers if t not in out]
+
+    if missing:
+        logging.info(f"[sectors] Yahoo pour {len(missing)} tickers")
+
+        for i, tk in enumerate(missing, 1):
+            sector = None
+
+            try:
+                info = yf.Ticker(tk).info or {}
+                sector = info.get("sector") if isinstance(info, dict) else None
+            except Exception:
+                sector = None
+
+            out[tk] = sector if sector else "UNKNOWN"
+
+            if i % 25 == 0:
+                time.sleep(0.15)
+
+        try:
+            pd.DataFrame({
+                "ticker": list(out.keys()),
+                "sector": list(out.values()),
+            }).to_csv(cfg.sectors_cache, index=False)
+        except Exception:
+            pass
+
+    return out
+
+
+def _bucket_from_cap(cap: Optional[float]) -> str:
+    if cap is None or not np.isfinite(cap) or cap <= 0:
+        return "UNKNOWN"
+
+    if cap < cfg.cap_small_max:
+        return "SMALL"
+
+    if cap < cfg.cap_mid_max:
+        return "MID"
+
+    return "LARGE"
+
+
+def get_market_caps_for_universe(tickers: List[str]) -> Dict[str, float]:
+    caps: Dict[str, float] = {}
+
+    if os.path.exists(cfg.marketcap_cache):
+        try:
+            dfc = pd.read_csv(cfg.marketcap_cache)
+            if {"ticker", "market_cap"}.issubset(dfc.columns):
+                for t, c in zip(dfc["ticker"].astype(str), dfc["market_cap"]):
+                    try:
+                        caps[t.upper()] = float(c) if np.isfinite(c) else np.nan
+                    except Exception:
+                        caps[t.upper()] = np.nan
+        except Exception:
+            pass
+
+    missing = [t for t in tickers if (t not in caps) or (not np.isfinite(caps.get(t, np.nan)))]
+
+    def _fetch_one(tk: str):
+        mc = np.nan
+
+        try:
+            yt = yf.Ticker(tk)
+            fi = getattr(yt, "fast_info", None)
+
+            if isinstance(fi, dict):
+                mc = fi.get("market_cap", fi.get("marketCap", np.nan))
+
+            if not np.isfinite(mc):
+                info = getattr(yt, "info", None) or {}
+                if isinstance(info, dict):
+                    mc = info.get("marketCap", np.nan)
+
+        except Exception:
+            mc = np.nan
+
+        return tk, mc
+
+    if missing:
+        logging.info(f"[mktcap] Yahoo pour {len(missing)} tickers")
+
+        with ThreadPoolExecutor(max_workers=cfg.marketcap_max_workers) as ex:
+            futs = [ex.submit(_fetch_one, tk) for tk in missing]
+
+            for fu in as_completed(futs):
+                tk, mc = fu.result()
+
+                try:
+                    caps[tk] = float(mc) if np.isfinite(mc) else np.nan
+                except Exception:
+                    caps[tk] = np.nan
+
+        try:
+            pd.DataFrame({
+                "ticker": list(caps.keys()),
+                "market_cap": [caps[k] for k in caps.keys()],
+            }).to_csv(cfg.marketcap_cache, index=False)
+        except Exception:
+            pass
+
+    return caps
+
+
+def attach_size_info(
+    df: pd.DataFrame,
+    market_caps: Dict[str, float],
+    panel_liq: Optional[pd.DataFrame],
+    asof_date: pd.Timestamp,
+) -> pd.DataFrame:
+    out = df.copy()
+    out["ticker"] = out["ticker"].astype(str).str.upper()
+    out["market_cap"] = out["ticker"].map(lambda t: market_caps.get(t, np.nan))
+    out["size_bucket"] = out["market_cap"].map(lambda c: _bucket_from_cap(c))
+
+    if panel_liq is not None and not panel_liq.empty:
+        pl = panel_liq.copy()
+        pl["date"] = pd.to_datetime(pl["date"])
+        pl["ticker"] = pl["ticker"].astype(str).str.upper()
+
+        snap_dt = pl.loc[pl["date"] <= pd.Timestamp(asof_date), "date"].max()
+
+        if pd.notna(snap_dt):
+            snap = pl[pl["date"] == pd.Timestamp(snap_dt)].copy()
+
+            cols_keep = ["ticker"]
+            for c in ["size20_logdv", "adv20_eur"]:
+                if c in snap.columns:
+                    cols_keep.append(c)
+
+            snap = snap[cols_keep].drop_duplicates("ticker")
+            out = out.merge(snap, on="ticker", how="left")
+
+            if "size20_logdv" in out.columns and out["size20_logdv"].notna().any():
+                q1 = float(out["size20_logdv"].quantile(cfg.size_q_small))
+                q2 = float(out["size20_logdv"].quantile(cfg.size_q_mid))
+
+                def _bucket_proxy(row):
+                    if row.get("size_bucket", "UNKNOWN") != "UNKNOWN":
+                        return row["size_bucket"]
+
+                    x = row.get("size20_logdv", np.nan)
+
+                    if not np.isfinite(x):
+                        return "UNKNOWN"
+
+                    if x <= q1:
+                        return "SMALL"
+
+                    if x <= q2:
+                        return "MID"
+
+                    return "LARGE"
+
+                out["size_bucket"] = out.apply(_bucket_proxy, axis=1)
+
+    return out
+
+
+# =============================================================================
+# FAST FRACDIFF / DD
+# =============================================================================
+@njit(cache=True)
+def _fracdiff_weights_floored_numba(d: float, thr: float, max_size: int) -> np.ndarray:
+    w = np.empty(max_size, dtype=np.float64)
+    w[0] = 1.0
+    n = 1
+
+    for k in range(1, max_size):
+        w[k] = -w[k - 1] * ((d - k + 1.0) / k)
+        n = k + 1
+
+        if abs(w[k]) < thr:
+            break
+
+    out = np.empty(n, dtype=np.float64)
+
+    for i in range(n):
+        out[i] = w[n - 1 - i]
+
+    return out
+
+
+@njit(cache=True)
+def _fracdiff_apply_numba(x: np.ndarray, w: np.ndarray) -> np.ndarray:
+    n = x.shape[0]
+    m = w.shape[0]
+    out = np.empty(n, dtype=np.float64)
+
+    for i in range(n):
+        out[i] = np.nan
+
+    if n < m:
+        return out
+
+    for i in range(m - 1, n):
+        acc = 0.0
+        ok = True
+
+        for j in range(m):
+            v = x[i - m + 1 + j]
+
+            if not np.isfinite(v):
+                ok = False
+                break
+
+            acc += v * w[j]
+
+        out[i] = acc if ok else np.nan
+
+    return out
+
+
+def fracdiff_series_fast(log_price: pd.Series, d: float, threshold: float = 1e-4) -> pd.Series:
+    if log_price is None or log_price.empty:
+        return pd.Series(index=log_price.index if log_price is not None else None, dtype=float)
+
+    x = pd.to_numeric(log_price, errors="coerce").astype(float).values
+    max_size = len(x)
+
+    if max_size <= 2:
+        return pd.Series(index=log_price.index, dtype=float)
+
+    w = _fracdiff_weights_floored_numba(float(d), float(threshold), int(max_size))
+
+    if len(w) < 2:
+        return pd.Series(index=log_price.index, dtype=float)
+
+    y = _fracdiff_apply_numba(x, w)
+
+    return pd.Series(y, index=log_price.index).bfill()
+
+
+def fracdiff_series(log_price: pd.Series, d: float, threshold: float = 1e-4) -> pd.Series:
+    return fracdiff_series_fast(log_price, d, threshold)
+
+
+@njit(cache=True)
+def _future_max_dd_numba(prices: np.ndarray, start_i: int, end_i: int) -> float:
+    running_max = -1e18
+    max_dd = 0.0
+
+    for i in range(start_i, end_i):
+        v = prices[i]
+
+        if not np.isfinite(v) or v <= 0:
+            continue
+
+        if v > running_max:
+            running_max = v
+        else:
+            dd = (running_max - v) / (running_max + 1e-18)
+
+            if dd > max_dd:
+                max_dd = dd
+
+    if max_dd < 0:
+        max_dd = 0.0
+
+    if max_dd > 1:
+        max_dd = 1.0
+
+    return max_dd
+
+
+def future_max_dd(window: np.ndarray) -> float:
+    if window is None or len(window) < 2:
+        return np.nan
+
+    arr = np.asarray(window, dtype=np.float64)
+    return float(_future_max_dd_numba(arr, 0, len(arr)))
+
+
+# =============================================================================
+# FEATURES / MACRO / STRESS
+# =============================================================================
+def _rolling_skew(x: np.ndarray) -> float:
+    x = np.asarray(x, dtype=float)
+
+    if x.size < 3:
+        return np.nan
+
+    mu = x.mean()
+    s2 = np.mean((x - mu) ** 2)
+
+    if s2 <= 1e-18:
+        return 0.0
+
+    s = math.sqrt(s2)
+    m3 = np.mean((x - mu) ** 3)
+
+    return float(m3 / (s ** 3 + 1e-18))
+
+
+def compute_stress_block(idx: pd.DatetimeIndex, mkt_symbol_used: str) -> pd.DataFrame:
+    idx = pd.DatetimeIndex(pd.to_datetime(idx), name="date")
+
+    start = idx.min().date() - timedelta(days=365 * cfg.start_years + 200)
+    end = idx.max().date() + timedelta(days=1)
+
+    mkt = yf_series(mkt_symbol_used, start, end)
+
+    if mkt is None or mkt.empty:
+        mkt = yf_series(MKT_PRIMARY, start, end)
+
+        if mkt is None or mkt.empty:
+            mkt = yf_series(MKT_FALLBACK, start, end)
+
+    if mkt is None or mkt.empty:
+        out = pd.DataFrame(index=idx)
+        for c in ["RV20", "SKEW20", "Z_VOL", "Z_SKEW", "Z_VIX", "STRESS_SCORE"]:
+            out[c] = 0.0
+        return out
+
+    mkt = mkt.asfreq("B").ffill(limit=5)
+    r = np.log(mkt / mkt.shift(1))
+
+    rv = r.rolling(cfg.stress_win).std() * np.sqrt(252) * 100.0
+    skew = r.rolling(cfg.stress_win).apply(lambda x: _rolling_skew(x.values), raw=False)
+
+    def zroll(s: pd.Series, w: int) -> pd.Series:
+        mu = s.rolling(w).mean()
+        sd = s.rolling(w).std()
+        return (s - mu) / (sd + 1e-9)
+
+    z_vol = zroll(rv, cfg.stress_norm_win)
+    z_skew = -zroll(skew, cfg.stress_norm_win)
+
+    out = pd.DataFrame({
+        "RV20": rv,
+        "SKEW20": skew,
+        "Z_VOL": z_vol,
+        "Z_SKEW": z_skew,
+    }).reindex(idx).ffill().bfill()
+
+    if cfg.stress_use_vix:
+        vix = yf_series("^VIX", start, end)
+
+        if vix is not None and not vix.empty:
+            vix = vix.asfreq("B").ffill(limit=5)
+            out["Z_VIX"] = zroll(vix, cfg.stress_norm_win).reindex(idx).ffill().bfill()
+        else:
+            out["Z_VIX"] = 0.0
+    else:
+        out["Z_VIX"] = 0.0
+
+    stress = cfg.stress_w_vol * out["Z_VOL"] + cfg.stress_w_skew * out["Z_SKEW"]
+
+    if cfg.stress_use_vix:
+        stress = stress + cfg.stress_w_vix * out["Z_VIX"]
+
+    out["STRESS_SCORE"] = stress.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+
+    return out
+
+
+def load_macro_block(index_like: pd.DatetimeIndex, mkt_symbol_used: str) -> pd.DataFrame:
+    idx = pd.DatetimeIndex(pd.to_datetime(index_like), name="date")
+
+    if not cfg.enable_macro:
+        return pd.DataFrame(index=idx)
+
+    start = idx.min().date() - timedelta(days=10)
+    end = idx.max().date() + timedelta(days=1)
+
+    cols = {}
+
+    for sym, alias in cfg.macro_symbols.items():
+        try:
+            s = yf_series(sym, start, end)
+
+            if s is not None and not s.empty:
+                cols[alias] = s.astype(float)
+        except Exception:
+            continue
+
+    df = pd.DataFrame(cols).sort_index().asfreq("B").ffill(limit=5).reindex(idx) if cols else pd.DataFrame(index=idx)
+    stress = compute_stress_block(idx, mkt_symbol_used)
+    df = df.join(stress, how="left")
+
+    for c in df.columns:
+        if c in ("RV20", "SKEW20", "Z_VOL", "Z_SKEW", "Z_VIX", "STRESS_SCORE"):
+            continue
+
+        s = df[c]
+        std = s.std()
+
+        if np.isfinite(std) and std > 0:
+            df[c] = (s - s.mean()) / (std + 1e-9)
+        else:
+            df[c] = 0.0
+
+    df.index.name = "date"
+
+    return df
+
+
+def make_features(close: pd.Series, volume: pd.Series, mkt_close: pd.Series) -> Tuple[pd.DataFrame, pd.Series]:
+    df = pd.DataFrame({"close": close, "vol": volume}).asfreq("B").ffill(limit=3)
+
+    lpx = np.log(df["close"] + 1e-9)
+
+    df["r1"] = np.log(df["close"] / df["close"].shift(1) + 1e-12)
+    df["r5"] = np.log(df["close"] / df["close"].shift(5) + 1e-12)
+    df["r20"] = np.log(df["close"] / df["close"].shift(20) + 1e-12)
+    df["r60"] = np.log(df["close"] / df["close"].shift(60) + 1e-12)
+    df["r120"] = np.log(df["close"] / df["close"].shift(120) + 1e-12)
+
+    try:
+        fd = fracdiff_series_fast(lpx, d=cfg.fd_d, threshold=cfg.fd_threshold)
+        df["fd"] = fd
+        df["fd_r1"] = df["fd"] - df["fd"].shift(1)
+        df["fd_vol20"] = df["fd_r1"].rolling(20).std()
+        df["fd_vol60"] = df["fd_r1"].rolling(60).std()
+        df["fd_vol120"] = df["fd_r1"].rolling(120).std()
+    except Exception:
+        df["fd_r1"] = np.nan
+        df["fd_vol20"] = np.nan
+        df["fd_vol60"] = np.nan
+        df["fd_vol120"] = np.nan
+
+    df["vol20"] = df["r1"].rolling(20).std()
+    df["vol60"] = df["r1"].rolling(60).std()
+    df["vol120"] = df["r1"].rolling(120).std()
+
+    ema50 = df["close"].ewm(span=50, adjust=False).mean()
+    ema200 = df["close"].ewm(span=200, adjust=False).mean()
+
+    df["close_over_ema50"] = df["close"] / (ema50 + 1e-9) - 1.0
+    df["ema50_over_ema200"] = ema50 / (ema200 + 1e-9) - 1.0
+
+    mkt = pd.DataFrame({"mkt_close": mkt_close}).asfreq("B").ffill(limit=3).reindex(df.index)
+    mkt["mkt_r1"] = np.log(mkt["mkt_close"] / mkt["mkt_close"].shift(1) + 1e-12)
+
+    cov_60 = df["r1"].rolling(60).cov(mkt["mkt_r1"])
+    var_m = mkt["mkt_r1"].rolling(60).var()
+
+    df["beta60"] = cov_60 / (var_m + 1e-12)
+
+    dv = (df["close"] * df["vol"]).replace([np.inf, -np.inf], np.nan)
+
+    df["size20_logdv"] = np.log(dv.rolling(20).mean() + 1e-9)
+    df["adv20_eur"] = (df["close"] * df["vol"]).rolling(20).mean()
+
+    feats = df.drop(columns=["close", "vol", "fd"], errors="ignore")
+
+    return feats, df["close"]
+
+
+# =============================================================================
+# PANEL / NORMALIZATION / SEQUENCES
+# =============================================================================
+def build_panel(
+    tickers: List[str],
+    asof: date,
+    mkt_close: pd.Series,
+    sectors: Dict[str, str],
+    mkt_symbol_used: str,
+) -> Tuple[pd.DataFrame, Dict[str, int], List[str], pd.DataFrame]:
+    end = asof
+    start = end - timedelta(days=365 * cfg.start_years + 20)
+
+    icb_labels = sorted({sector_to_icb(sectors.get(t, "UNKNOWN")) for t in tickers} | {"UNKNOWN"})
+    icb_vocab = {lab: i for i, lab in enumerate(icb_labels)}
+
+    batch = load_ohlcv_yf_batch_chunked(tickers, start, end)
+
+    rows = []
+
+    for tk, dfx in batch.items():
+        if dfx is None or dfx.empty:
+            continue
+
+        try:
+            feats, close = make_features(dfx["Close"], dfx["Volume"], mkt_close)
+        except Exception as e:
+            logging.warning(f"[features] {tk} failed: {e}")
+            continue
+
+        g = feats.copy()
+        g["close"] = close
+        g["ticker"] = tk
+        g["date"] = g.index
+        g["sector_icb"] = sector_to_icb(sectors.get(tk, "UNKNOWN"))
+
+        rows.append(g.reset_index(drop=True))
+
+    if not rows:
+        raise RuntimeError("Aucune donnée Yahoo valide.")
+
+    panel = pd.concat(rows, ignore_index=True)
+    panel["date"] = pd.to_datetime(panel["date"])
+
+    macro = load_macro_block(panel["date"].sort_values().unique(), mkt_symbol_used)
+
+    if macro is not None and not macro.empty and len(macro.columns) > 0:
+        m2 = macro.reset_index()
+        m2["date"] = pd.to_datetime(m2["date"])
+        panel = panel.merge(m2, on="date", how="left", validate="many_to_one")
+
+    panel["sector_id"] = panel["sector_icb"].map(icb_vocab).astype(int)
+    panel = panel.sort_values(["date", "ticker"]).reset_index(drop=True)
+
+    feat_cols = [c for c in panel.columns if c not in ("date", "ticker", "close", "sector_icb", "sector_id")]
+
+    cols_liq = ["date", "ticker"]
+    if "size20_logdv" in panel.columns:
+        cols_liq.append("size20_logdv")
+    if "adv20_eur" in panel.columns:
+        cols_liq.append("adv20_eur")
+
+    panel_liq = panel[cols_liq].copy()
+
+    return panel, icb_vocab, feat_cols, panel_liq
+
+
+def crosssection_norm_instant(panel: pd.DataFrame, feat_cols: List[str]) -> pd.DataFrame:
+    """
+    Normalisation cross-sectionnelle instantanée :
+    pour chaque date t, z-score sur l'univers disponible à t.
+    Pas de fuite temporelle, et meilleure robustesse au data drift macro.
+    """
+    out = panel.copy()
+    out["date"] = pd.to_datetime(out["date"])
+
+    feat_cols = [c for c in feat_cols if c in out.columns]
+
+    if not feat_cols:
+        return out
+
+    gmu = out.groupby("date")[feat_cols].transform("mean")
+    gsd = out.groupby("date")[feat_cols].transform("std").replace(0.0, 1.0).fillna(1.0)
+
+    out.loc[:, feat_cols] = (out[feat_cols].values - gmu.values) / (gsd.values + 1e-9)
+    out.loc[:, feat_cols] = out[feat_cols].replace([np.inf, -np.inf], np.nan)
+
+    return out
+
+
+def derive_regime_labels_by_date(panel: pd.DataFrame) -> pd.Series:
+    if "date" not in panel.columns:
+        return pd.Series(dtype=int)
+
+    dates = sorted(pd.to_datetime(panel["date"]).unique())
+
+    if "STRESS_SCORE" in panel.columns:
+        sscore = panel.groupby("date")["STRESS_SCORE"].mean()
+    else:
+        sscore = pd.Series(0.0, index=dates)
+
+    if "ema50_over_ema200" in panel.columns:
+        trend = panel.groupby("date")["ema50_over_ema200"].mean()
+    else:
+        trend = pd.Series(0.0, index=dates)
+
+    sscore = sscore.reindex(trend.index).fillna(0.0)
+    trend = trend.reindex(sscore.index).fillna(0.0)
+
+    regime = ((sscore > 1.0) | (trend < 0.0)).astype(int)
+    regime.name = "regime"
+
+    return regime
+
+
+@njit(cache=True)
+def _build_sequences_one_ticker_numba(
+    feats: np.ndarray,
+    close: np.ndarray,
+    regs: np.ndarray,
+    lookback: int,
+    horizons: np.ndarray,
+):
+    T = close.shape[0]
+    Hn = horizons.shape[0]
+    max_h = int(np.max(horizons))
+    nf = feats.shape[1]
+
+    cnt = 0
+
+    for t in range(lookback - 1, T - max_h):
+        ok = True
+
+        for i in range(t - lookback + 1, t + 1):
+            for j in range(nf):
+                if not np.isfinite(feats[i, j]):
+                    ok = False
+                    break
+            if not ok:
+                break
+
+        if not ok:
+            continue
+
+        if not (np.isfinite(close[t]) and close[t] > 0):
+            continue
+
+        for hi in range(Hn):
+            h = int(horizons[hi])
+            cf = close[t + h]
+
+            if not (np.isfinite(cf) and cf > 0):
+                ok = False
+                break
+
+        if not ok:
+            continue
+
+        cnt += 1
+
+    X = np.empty((cnt, lookback, nf), dtype=np.float32)
+    Yr = np.empty((cnt, Hn), dtype=np.float32)
+    Yd = np.empty((cnt, Hn), dtype=np.float32)
+    Yg = np.empty((cnt,), dtype=np.int64)
+    Didx = np.empty((cnt,), dtype=np.int64)
+
+    k = 0
+
+    for t in range(lookback - 1, T - max_h):
+        ok = True
+
+        for i in range(t - lookback + 1, t + 1):
+            for j in range(nf):
+                if not np.isfinite(feats[i, j]):
+                    ok = False
+                    break
+            if not ok:
+                break
+
+        if not ok:
+            continue
+
+        ct = close[t]
+
+        if not (np.isfinite(ct) and ct > 0):
+            continue
+
+        for hi in range(Hn):
+            h = int(horizons[hi])
+            cf = close[t + h]
+
+            if not (np.isfinite(cf) and cf > 0):
+                ok = False
+                break
+
+        if not ok:
+            continue
+
+        base = t - lookback + 1
+
+        for i in range(lookback):
+            for j in range(nf):
+                X[k, i, j] = feats[base + i, j]
+
+        for hi in range(Hn):
+            h = int(horizons[hi])
+            cf = close[t + h]
+            Yr[k, hi] = math.log((cf + 1e-9) / (ct + 1e-9))
+            Yd[k, hi] = _future_max_dd_numba(close, t + 1, t + h + 1)
+
+        Yg[k] = int(regs[t])
+        Didx[k] = t
+
+        k += 1
+
+    return X, Yr, Yd, Yg, Didx
+
+
+def build_sequences(panel: pd.DataFrame, tick2id: Dict[str, int]):
+    feat_cols = [c for c in panel.columns if c not in ("date", "ticker", "close", "sector_icb", "sector_id")]
+
+    horizons = np.array(list(cfg.horizons), dtype=np.int64)
+    regime_by_date = derive_regime_labels_by_date(panel)
+
+    Xs, Yr, Yd, Yg, TIDs, SIDs, Ds = [], [], [], [], [], [], []
+
+    for (tk, sid), g in panel.groupby(["ticker", "sector_id"], sort=False):
+        g = g.sort_values("date").reset_index(drop=True)
+
+        feats = g[feat_cols].values.astype(np.float32)
+        close = g["close"].values.astype(np.float64)
+        dates = pd.to_datetime(g["date"]).values
+        regs = regime_by_date.reindex(pd.to_datetime(g["date"])).fillna(0).values.astype(np.int64)
+
+        X, yr, yd, yg, didx = _build_sequences_one_ticker_numba(
+            feats,
+            close,
+            regs,
+            int(cfg.lookback),
+            horizons,
+        )
+
+        if X.shape[0] == 0:
+            continue
+
+        Xs.append(X)
+        Yr.append(yr)
+        Yd.append(yd)
+        Yg.append(yg)
+        TIDs.append(np.full((X.shape[0],), tick2id[tk], dtype=np.int64))
+        SIDs.append(np.full((X.shape[0],), int(sid), dtype=np.int64))
+        Ds.append(dates[didx])
+
+    if not Xs:
+        raise RuntimeError("Aucune séquence valide.")
+
+    return (
+        np.concatenate(Xs, axis=0).astype(np.float32),
+        np.concatenate(Yr, axis=0).astype(np.float32),
+        np.concatenate(Yd, axis=0).astype(np.float32),
+        np.concatenate(Yg, axis=0).astype(np.int64),
+        np.concatenate(TIDs, axis=0).astype(np.int64),
+        np.concatenate(SIDs, axis=0).astype(np.int64),
+        np.concatenate(Ds, axis=0),
+        feat_cols,
+    )
+
+
+def time_split(D: np.ndarray, ratio=(0.8, 0.1, 0.1)):
+    u = np.array(sorted(pd.to_datetime(pd.unique(D))))
+
+    if len(u) < 10:
+        raise RuntimeError("Pas assez de dates uniques pour split train/val/test.")
+
+    n = len(u)
+    n_tr = max(1, int(n * ratio[0]))
+    n_va = max(1, int(n * ratio[1]))
+
+    if n_tr + n_va >= n:
+        n_tr = max(1, n - 2)
+        n_va = 1
+
+    train_end = pd.Timestamp(u[n_tr - 1])
+    val_end = pd.Timestamp(u[n_tr + n_va - 1])
+
+    d = pd.to_datetime(D)
+
+    m_tr = d <= train_end
+    m_va = (d > train_end) & (d <= val_end)
+    m_te = d > val_end
+
+    return m_tr, m_va, m_te, train_end, val_end
+
+
+# =============================================================================
+# DATASET
+# =============================================================================
+class SeqDataset(Dataset):
+    def __init__(self, X, Y, Yd, Yg, TID, SID, D):
+        self.X = torch.from_numpy(X).float()
+        self.Y = torch.from_numpy(Y).float()
+        self.Yd = torch.from_numpy(Yd).float()
+        self.Yg = torch.from_numpy(Yg).long()
+        self.TID = torch.from_numpy(TID).long()
+        self.SID = torch.from_numpy(SID).long()
+        self.D = pd.to_datetime(D)
+
+    def __len__(self):
+        return self.X.shape[0]
+
+    def __getitem__(self, i):
+        return self.X[i], self.Y[i], self.TID[i], self.SID[i], self.Yd[i], self.Yg[i], self.D[i]
+
+
+def collate(batch):
+    X = torch.stack([b[0] for b in batch])
+    Y = torch.stack([b[1] for b in batch])
+    TID = torch.stack([b[2] for b in batch])
+    SID = torch.stack([b[3] for b in batch])
+    Yd = torch.stack([b[4] for b in batch])
+    Yg = torch.stack([b[5] for b in batch])
+    D = [pd.Timestamp(b[6]) for b in batch]
+    return X, Y, TID, SID, Yd, Yg, D
+
+
+# =============================================================================
+# NN MODELS
+# =============================================================================
+class GLU(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.proj = nn.Linear(d, d)
+        self.gate = nn.Sequential(nn.Linear(d, d), nn.Sigmoid())
+
+    def forward(self, x):
+        return torch.tanh(self.proj(x)) * self.gate(x)
+
+
+class Heads(nn.Module):
+    def __init__(self, d, out_dim, p):
+        super().__init__()
+
+        self.price = nn.Sequential(nn.Linear(d, 64), nn.ReLU(), nn.Dropout(p), nn.Linear(64, out_dim))
+        self.resid = nn.Sequential(nn.Linear(d, 64), nn.ReLU(), nn.Dropout(p), nn.Linear(64, out_dim))
+        self.vol = nn.Sequential(nn.Linear(d, 64), nn.ReLU(), nn.Dropout(p), nn.Linear(64, out_dim), nn.Softplus())
+        self.dd = nn.Sequential(nn.Linear(d, 64), nn.ReLU(), nn.Dropout(p), nn.Linear(64, out_dim), nn.Sigmoid())
+        self.reg = nn.Sequential(nn.Linear(d, 64), nn.ReLU(), nn.Dropout(p), nn.Linear(64, 2))
+
+    def forward(self, z):
+        return self.price(z) + self.resid(z), self.vol(z), self.dd(z), self.reg(z)
+
+
+class AttnPool(nn.Module):
+    def __init__(self, d, ad=64):
+        super().__init__()
+        self.W = nn.Linear(d, ad)
+        self.v = nn.Linear(ad, 1, bias=False)
+
+    def forward(self, H):
+        e = self.v(torch.tanh(self.W(H))).squeeze(-1)
+        a = torch.softmax(e, dim=1)
+        ctx = torch.sum(H * a.unsqueeze(-1), dim=1)
+        return ctx, a
+
+
+class GRUModel(nn.Module):
+    def __init__(self, nf, nt, ns, out_dim, p, h1, h2, et, es):
+        super().__init__()
+
+        self.glu = GLU(nf)
+        self.et = nn.Embedding(nt, et)
+        self.es = nn.Embedding(ns, es)
+        self.g1 = nn.GRU(nf + et + es, h1, batch_first=True)
+        self.ln = nn.LayerNorm(h1)
+        self.drop = nn.Dropout(p)
+        self.g2 = nn.GRU(h1, h2, batch_first=True)
+        self.att = AttnPool(h2)
+        self.heads = Heads(h2, out_dim, p)
+
+    def forward(self, x, tid, sid):
+        x = self.glu(x)
+        e = torch.cat([self.et(tid), self.es(sid)], dim=-1)
+        xe = torch.cat([x, e.unsqueeze(1).expand(-1, x.size(1), -1)], dim=-1)
+        h1, _ = self.g1(xe)
+        h1 = self.drop(self.ln(h1))
+        h2, _ = self.g2(h1)
+        z, _ = self.att(h2)
+        return self.heads(z)
+
+
+class TBlock(nn.Module):
+    def __init__(self, ni, no, k, dil, p):
+        super().__init__()
+
+        pad = dil
+
+        self.net = nn.Sequential(
+            nn.Conv1d(ni, no, k, padding=pad, dilation=dil),
+            nn.ReLU(),
+            nn.Dropout(p),
+            nn.Conv1d(no, no, k, padding=pad, dilation=dil),
+            nn.ReLU(),
+            nn.Dropout(p),
+        )
+
+        self.down = nn.Conv1d(ni, no, 1) if ni != no else None
+        self.act = nn.ReLU()
+
+    def forward(self, x):
+        out = self.net(x)
+        res = x if self.down is None else self.down(x)
+        return self.act(out + res)
+
+
+class TCNModel(nn.Module):
+    def __init__(self, nf, nt, ns, out_dim, p, chans, et, es):
+        super().__init__()
+
+        self.glu = GLU(nf)
+        self.et = nn.Embedding(nt, et)
+        self.es = nn.Embedding(ns, es)
+        self.inp = nn.Conv1d(nf + et + es, chans[0], 1)
+
+        layers = []
+        for i, ch in enumerate(chans):
+            in_ch = chans[i - 1] if i > 0 else chans[0]
+            layers.append(TBlock(in_ch, ch, k=3, dil=2 ** i, p=p))
+
+        self.tcn = nn.Sequential(*layers)
+        self.pool = nn.AdaptiveAvgPool1d(1)
+        self.heads = Heads(chans[-1], out_dim, p)
+
+    def forward(self, x, tid, sid):
+        x = self.glu(x)
+        e = torch.cat([self.et(tid), self.es(sid)], dim=-1)
+        xe = torch.cat([x, e.unsqueeze(1).expand(-1, x.size(1), -1)], dim=-1).transpose(1, 2)
+        z = self.pool(self.tcn(self.inp(xe))).squeeze(-1)
+        return self.heads(z)
+
+
+class PosEnc(nn.Module):
+    def __init__(self, d, mx=1024):
+        super().__init__()
+
+        pe = torch.zeros(mx, d)
+        pos = torch.arange(mx, dtype=torch.float).unsqueeze(1)
+        div = torch.exp(torch.arange(0, d, 2).float() * (-math.log(10000.0) / d))
+
+        pe[:, 0::2] = torch.sin(pos * div)
+        pe[:, 1::2] = torch.cos(pos * div)
+
+        self.register_buffer("pe", pe.unsqueeze(0))
+
+    def forward(self, x):
+        return x + self.pe[:, :x.size(1), :]
+
+
+class TFModel(nn.Module):
+    def __init__(self, nf, nt, ns, out_dim, p, d, nhead, nlayers, et, es):
+        super().__init__()
+
+        self.glu = GLU(nf)
+        self.et = nn.Embedding(nt, et)
+        self.es = nn.Embedding(ns, es)
+        self.proj = nn.Linear(nf + et + es, d)
+        self.pos = PosEnc(d)
+
+        enc = nn.TransformerEncoderLayer(d_model=d, nhead=nhead, dropout=p, batch_first=True)
+
+        self.enc = nn.TransformerEncoder(enc, num_layers=nlayers)
+        self.att = AttnPool(d)
+        self.heads = Heads(d, out_dim, p)
+
+    def forward(self, x, tid, sid):
+        x = self.glu(x)
+        e = torch.cat([self.et(tid), self.es(sid)], dim=-1)
+        z = self.proj(torch.cat([x, e.unsqueeze(1).expand(-1, x.size(1), -1)], dim=-1))
+        z = self.pos(z)
+        z = self.enc(z)
+        z, _ = self.att(z)
+        return self.heads(z)
+
+
+# =============================================================================
+# TRAIN / IC
+# =============================================================================
+def ic_by_date_from_arrays(y, p, dates, min_n=15):
+    df = pd.DataFrame({
+        "date": pd.to_datetime(dates),
+        "y": np.asarray(y, dtype=float),
+        "p": np.asarray(p, dtype=float),
+    }).dropna()
+
+    ics = []
+
+    for _, g in df.groupby("date"):
+        if len(g) >= min_n:
+            ic = np.corrcoef(pd.Series(g["y"]).rank().values, pd.Series(g["p"]).rank().values)[0, 1]
+            if np.isfinite(ic):
+                ics.append(ic)
+
+    return float(np.nanmean(ics)) if ics else float("nan")
+
+
+def ic_on_loader(model, dl, device, horizons, target_h):
+    model.eval()
+
+    hi = list(horizons).index(target_h)
+
+    ys, ps, ds = [], [], []
+
+    with torch.no_grad():
+        for X, Y, TID, SID, _, _, D in dl:
+            X = X.to(device)
+            Y = Y.to(device)
+            TID = TID.to(device)
+            SID = SID.to(device)
+
+            Yp, _, _, _ = model(X, TID, SID)
+
+            ys.append(Y[:, hi].detach().cpu().numpy())
+            ps.append(Yp[:, hi].detach().cpu().numpy())
+            ds.append(np.array(D))
+
+    if not ys:
+        return float("nan")
+
+    return ic_by_date_from_arrays(np.concatenate(ys), np.concatenate(ps), np.concatenate(ds))
+
+
+def weighted_huber(horizons, target_h, delta=1.0):
+    w = torch.tensor([1.0 if h == target_h else 0.6 for h in horizons], dtype=torch.float32)
+
+    def fn(yp, yt):
+        e = yp - yt
+        ae = e.abs()
+        h = torch.where(ae <= delta, 0.5 * e * e, delta * (ae - 0.5 * delta))
+        return (h * w.to(h.device)).mean()
+
+    return fn
+
+
+def train_one(model, dl_tr, dl_va, device, horizons, target_h):
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=5)
+
+    lp = weighted_huber(horizons, target_h, 1.0)
+    lv = nn.L1Loss()
+    ld = nn.L1Loss()
+    lg = nn.CrossEntropyLoss()
+
+    scaler = GradScaler(enabled=(cfg.use_amp and device.type == "cuda"))
+
+    best_state = None
+    best_mse = 1e18
+    best_ic = -1e9
+    es = 0
+    hi = list(horizons).index(target_h)
+
+    for ep in range(1, cfg.max_epochs + 1):
+        model.train()
+
+        acc = 0.0
+        n = 0
+
+        for X, Y, TID, SID, Yd, Yg, _ in dl_tr:
+            X = X.to(device)
+            Y = Y.to(device)
+            TID = TID.to(device)
+            SID = SID.to(device)
+            Yd = Yd.to(device)
+            Yg = Yg.to(device)
+
+            opt.zero_grad(set_to_none=True)
+
+            with autocast(enabled=(cfg.use_amp and device.type == "cuda")):
+                Yp, Vp, Dp, Gp = model(X, TID, SID)
+
+                loss = (
+                    lp(Yp, Y)
+                    + cfg.mt_lambda_vol * lv(Vp, torch.abs(Y))
+                    + cfg.mt_lambda_dd * ld(Dp, Yd)
+                    + cfg.mt_lambda_reg * lg(Gp, Yg)
+                )
+
+            scaler.scale(loss).backward()
+
+            if cfg.grad_clip:
+                scaler.unscale_(opt)
+                nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+
+            scaler.step(opt)
+            scaler.update()
+
+            acc += float(loss.detach().cpu().item()) * X.size(0)
+            n += X.size(0)
+
+        model.eval()
+
+        vloss = 0.0
+        vn = 0
+
+        with torch.no_grad():
+            for X, Y, TID, SID, _, _, _ in dl_va:
+                X = X.to(device)
+                Y = Y.to(device)
+                TID = TID.to(device)
+                SID = SID.to(device)
+
+                Yp, _, _, _ = model(X, TID, SID)
+
+                vloss += ((Yp[:, hi] - Y[:, hi]) ** 2).mean().item() * X.size(0)
+                vn += X.size(0)
+
+        vloss = vloss / max(vn, 1)
+
+        ic = ic_on_loader(model, dl_va, device, horizons, target_h)
+        best_ic = max(best_ic, ic if np.isfinite(ic) else -1e9)
+
+        sched.step(vloss)
+
+        logging.info(f"[train] ep={ep:02d} tr={acc / max(n, 1):.4f} val_mse={vloss:.6f} val_ic={ic:.4f}")
+
+        if vloss + 1e-8 < best_mse:
+            best_mse = vloss
+            es = 0
+            best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        else:
+            es += 1
+            if es >= 10:
+                break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    return best_state, float(best_ic)
+
+
+def softmax_weights_from_scores(scores: Dict[str, float], beta: float, floor: float) -> Dict[str, float]:
+    keys = list(scores.keys())
+    vals = np.array([scores[k] for k in keys], dtype=float)
+
+    if not np.isfinite(vals).any():
+        return {k: 1.0 / len(keys) for k in keys}
+
+    finite = vals[np.isfinite(vals)]
+    floor_val = np.nanmin(finite) if finite.size > 0 else 0.0
+    vals = np.where(np.isfinite(vals), vals, floor_val)
+
+    w = np.exp(beta * (vals - vals.max()))
+    w = w / (w.sum() + 1e-12)
+
+    w = np.maximum(w, floor)
+    w = w / (w.sum() + 1e-12)
+
+    return {keys[i]: float(w[i]) for i in range(len(keys))}
+
+
+def softmax_arch_weights(ics: Dict[str, float]) -> Dict[str, float]:
+    if not cfg.arch_weight_enable:
+        return {k: 1.0 / len(ics) for k in ics}
+    return softmax_weights_from_scores(ics, cfg.arch_weight_beta, cfg.arch_weight_floor)
+
+
+# =============================================================================
+# PREDICT NN MC
+# =============================================================================
+@torch.no_grad()
+def predict_mc_meta_ensemble(ensembles, dl, device, samples, horizons, id2tick, id2sector, arch_weights):
+    rows = []
+
+    for X, Y, TID, SID, Yd, Yg, D in dl:
+        X = X.to(device)
+        TID = TID.to(device)
+        SID = SID.to(device)
+
+        means_log, vars_log = [], []
+        means_dd, vars_dd = [], []
+        aw_list = []
+
+        for ens in ensembles:
+            a = float(arch_weights.get(ens["name"], 1.0))
+            ctor = ens["ctor"]
+
+            for st in ens["states"]:
+                m = ctor().to(device)
+                m.load_state_dict(st, strict=False)
+                m.train()
+
+                slog, sdd = [], []
+
+                for _ in range(samples):
+                    with autocast(enabled=(cfg.use_amp and device.type == "cuda")):
+                        Yp, Vp, Dp, Gp = m(X, TID, SID)
+
+                    slog.append(Yp.detach().cpu().numpy())
+                    sdd.append(Dp.detach().cpu().numpy())
+
+                slog = np.stack(slog, axis=0)
+                sdd = np.stack(sdd, axis=0)
+
+                means_log.append(slog.mean(axis=0))
+                vars_log.append(slog.var(axis=0) + 1e-12)
+                means_dd.append(sdd.mean(axis=0))
+                vars_dd.append(sdd.var(axis=0) + 1e-12)
+                aw_list.append(a)
+
+                del m
+
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+        means_log = np.stack(means_log, axis=0)
+        vars_log = np.stack(vars_log, axis=0)
+        means_dd = np.stack(means_dd, axis=0)
+        vars_dd = np.stack(vars_dd, axis=0)
+
+        aw = np.array(aw_list, dtype=float).reshape(-1, 1, 1)
+
+        prec = aw / vars_log
+        prec_sum = prec.sum(axis=0) + 1e-12
+        mean_log = (means_log * prec).sum(axis=0) / prec_sum
+        var_log = 1.0 / prec_sum
+
+        precd = aw / vars_dd
+        precd_sum = precd.sum(axis=0) + 1e-12
+        mean_dd = (means_dd * precd).sum(axis=0) / precd_sum
+        var_dd = 1.0 / precd_sum
+
+        for i in range(X.size(0)):
+            tid_i = int(TID[i].detach().cpu().numpy())
+            sid_i = int(SID[i].detach().cpu().numpy())
+
+            for hi, H in enumerate(horizons):
+                mu = float(mean_log[i, hi])
+                sig = float(math.sqrt(max(var_log[i, hi], 1e-12)))
+
+                pred_pct = (math.exp(mu) - 1.0) * 100.0
+                inc_pct = (math.exp(mu + sig) - math.exp(mu - sig)) * 50.0
+
+                rows.append({
+                    "date": pd.to_datetime(D[i]),
+                    "ticker": id2tick[tid_i],
+                    "sector_icb": id2sector[sid_i],
+                    "H": int(H),
+                    "pred_nn_pct": float(pred_pct),
+                    "incert_nn_pct": float(inc_pct),
+                    "dd_mu": float(mean_dd[i, hi]),
+                    "dd_sigma": float(math.sqrt(max(var_dd[i, hi], 1e-12))),
+                })
+
+    return pd.DataFrame(rows)
+
+
+# =============================================================================
+# LIGHTGBM HYBRID
+# =============================================================================
+def make_tabular_from_sequences(
+    X: np.ndarray,
+    TID: np.ndarray,
+    SID: np.ndarray,
+    feat_cols: List[str],
+    include_ticker_id: bool = False,
+):
+    """
+    Transforme X 3D [N, lookback, features] en table :
+    last, mean20, std20, mean60, std60, min60, max60 + sector_id + optional ticker_id.
+    """
+    X = np.asarray(X, dtype=np.float32)
+    n, lb, nf = X.shape
+
+    last = X[:, -1, :]
+    w20 = X[:, -min(20, lb):, :]
+
+    mean20 = np.nanmean(w20, axis=1)
+    std20 = np.nanstd(w20, axis=1)
+    mean60 = np.nanmean(X, axis=1)
+    std60 = np.nanstd(X, axis=1)
+    min60 = np.nanmin(X, axis=1)
+    max60 = np.nanmax(X, axis=1)
+
+    parts = [last, mean20, std20, mean60, std60, min60, max60]
+
+    names = []
+    for prefix in ["last", "mean20", "std20", "mean60", "std60", "min60", "max60"]:
+        names.extend([f"{prefix}_{c}" for c in feat_cols])
+
+    sid = np.asarray(SID).reshape(-1, 1).astype(np.float32)
+    parts.append(sid)
+    names.append("sector_id")
+
+    if include_ticker_id:
+        tid = np.asarray(TID).reshape(-1, 1).astype(np.float32)
+        parts.append(tid)
+        names.append("ticker_id")
+
+    Xtab = np.concatenate(parts, axis=1)
+    Xtab = np.nan_to_num(Xtab, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+    return Xtab, names
+
+
+def train_lgbm_bag_by_horizon(Xtab, Y, D, m_tr, m_va):
+    if (not cfg.enable_lgbm) or (not LGBM_OK):
+        logging.warning("[LGBM] désactivé ou lightgbm non installé.")
+        return {}, {"lgbm": float("nan")}
+
+    models_by_H = {}
+    ic_by_H = {}
+
+    for hi, H in enumerate(cfg.horizons):
+        y_tr = Y[m_tr, hi].astype(float)
+        y_va = Y[m_va, hi].astype(float)
+
+        X_tr = Xtab[m_tr]
+        X_va = Xtab[m_va]
+        D_va = pd.to_datetime(D[m_va])
+
+        bag = []
+        preds_va = []
+
+        for seed in cfg.lgbm_bag_seeds:
+            model = lgb.LGBMRegressor(
+                objective="regression",
+                n_estimators=cfg.lgbm_n_estimators,
+                learning_rate=cfg.lgbm_learning_rate,
+                num_leaves=cfg.lgbm_num_leaves,
+                subsample=cfg.lgbm_subsample,
+                colsample_bytree=cfg.lgbm_colsample_bytree,
+                min_child_samples=cfg.lgbm_min_child_samples,
+                reg_alpha=cfg.lgbm_reg_alpha,
+                reg_lambda=cfg.lgbm_reg_lambda,
+                random_state=seed,
+                n_jobs=-1,
+                verbosity=-1,
+            )
+
+            model.fit(
+                X_tr,
+                y_tr,
+                eval_set=[(X_va, y_va)],
+                eval_metric="l2",
+                callbacks=[lgb.early_stopping(60, verbose=False)],
+            )
+
+            p_va = model.predict(X_va, num_iteration=model.best_iteration_)
+            preds_va.append(p_va)
+            bag.append(model)
+
+        p_va_mean = np.mean(np.vstack(preds_va), axis=0)
+        ic = ic_by_date_from_arrays(y_va, p_va_mean, D_va)
+
+        models_by_H[int(H)] = bag
+        ic_by_H[int(H)] = float(ic)
+
+        logging.info(f"[LGBM] H{H} val_ic={ic:.4f}")
+
+    ic_lgbm_target = ic_by_H.get(int(cfg.target_h), float("nan"))
+
+    return models_by_H, {"lgbm": ic_lgbm_target, "lgbm_by_H": ic_by_H}
+
+
+def predict_lgbm_bag(models_by_H, Xtab_te, D_te, TID_te, SID_te, id2tick, id2sector):
+    if not models_by_H:
+        return pd.DataFrame()
+
+    rows = []
+
+    for H, bag in models_by_H.items():
+        preds = []
+
+        for model in bag:
+            preds.append(model.predict(Xtab_te, num_iteration=getattr(model, "best_iteration_", None)))
+
+        preds = np.vstack(preds)
+        mean_log = preds.mean(axis=0)
+        sig_log = preds.std(axis=0) + 1e-12
+
+        pred_pct = (np.exp(mean_log) - 1.0) * 100.0
+        incert_pct = (np.exp(mean_log + sig_log) - np.exp(mean_log - sig_log)) * 50.0
+
+        for i in range(Xtab_te.shape[0]):
+            rows.append({
+                "date": pd.to_datetime(D_te[i]),
+                "ticker": id2tick[int(TID_te[i])],
+                "sector_icb": id2sector[int(SID_te[i])],
+                "H": int(H),
+                "pred_lgbm_pct": float(pred_pct[i]),
+                "incert_lgbm_pct": float(incert_pct[i]),
+            })
+
+    return pd.DataFrame(rows)
+
+
+def hybridize_predictions(df_nn, df_lgbm, ic_nn, ic_lgbm):
+    df = df_nn.copy()
+
+    if df_lgbm is None or df_lgbm.empty:
+        df["pred_lgbm_pct"] = np.nan
+        df["incert_lgbm_pct"] = np.nan
+        df["model_disagreement_pct"] = 0.0
+        df["w_nn"] = 1.0
+        df["w_lgbm"] = 0.0
+        df["pred_pct"] = df["pred_nn_pct"]
+        df["incert_pct"] = df["incert_nn_pct"]
+        return df, {"nn": 1.0, "lgbm": 0.0}
+
+    df_l = df_lgbm.copy()
+    df_l["date"] = pd.to_datetime(df_l["date"])
+    df["date"] = pd.to_datetime(df["date"])
+
+    df = df.merge(
+        df_l,
+        on=["date", "ticker", "sector_icb", "H"],
+        how="left",
+    )
+
+    scores = {
+        "nn": ic_nn,
+        "lgbm": ic_lgbm,
+    }
+
+    w = softmax_weights_from_scores(scores, cfg.hybrid_weight_beta, cfg.hybrid_weight_floor)
+
+    w_nn = float(w.get("nn", 1.0))
+    w_lgbm = float(w.get("lgbm", 0.0))
+
+    df["pred_lgbm_pct"] = df["pred_lgbm_pct"].fillna(df["pred_nn_pct"])
+    df["incert_lgbm_pct"] = df["incert_lgbm_pct"].fillna(df["incert_nn_pct"])
+
+    df["w_nn"] = w_nn
+    df["w_lgbm"] = w_lgbm
+
+    df["pred_pct"] = w_nn * df["pred_nn_pct"] + w_lgbm * df["pred_lgbm_pct"]
+
+    df["model_disagreement_pct"] = (df["pred_nn_pct"] - df["pred_lgbm_pct"]).abs()
+
+    df["incert_pct"] = np.sqrt(
+        (w_nn * df["incert_nn_pct"]) ** 2
+        + (w_lgbm * df["incert_lgbm_pct"]) ** 2
+        + (cfg.hybrid_disagreement_k * df["model_disagreement_pct"]) ** 2
+    )
+
+    return df, w
+
+
+
+# =============================================================================
+# V16.1 SAFETY LAYER — predictions, investability, Yahoo data sanity
+# =============================================================================
+def _horizon_dict_values(prefix: str):
+    return {
+        20: getattr(cfg, f"{prefix}_H20"),
+        60: getattr(cfg, f"{prefix}_H60"),
+        120: getattr(cfg, f"{prefix}_H120"),
+        252: getattr(cfg, f"{prefix}_H252"),
+    }
+
+
+def apply_prediction_safety(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Hard safety layer applied after NN/LGBM hybridization.
+    Purpose: prevent absurd percentage forecasts, near-zero uncertainty, and high
+    NN/LGBM disagreement from contaminating rankings and the backtest.
+    """
+    out = df.copy()
+
+    if out.empty or "H" not in out.columns:
+        return out
+
+    pred_clip = _horizon_dict_values("pred_clip_pct")
+    inc_floor = _horizon_dict_values("min_incert_pct")
+    dis_max = _horizon_dict_values("max_disagreement_pct")
+
+    out["H"] = out["H"].astype(int)
+
+    for H in sorted(out["H"].dropna().unique()):
+        H = int(H)
+        m = out["H"] == H
+
+        pc = float(pred_clip.get(H, 80.0))
+        inf = float(inc_floor.get(H, 3.0))
+        dm = float(dis_max.get(H, 150.0))
+
+        for c in ["pred_pct", "pred_nn_pct", "pred_lgbm_pct"]:
+            if c in out.columns:
+                out.loc[m, c] = pd.to_numeric(out.loc[m, c], errors="coerce").clip(-pc, pc)
+
+        for c in ["incert_pct", "incert_nn_pct", "incert_lgbm_pct"]:
+            if c in out.columns:
+                out.loc[m, c] = pd.to_numeric(out.loc[m, c], errors="coerce").clip(lower=inf)
+
+        if "model_disagreement_pct" in out.columns:
+            out.loc[m, "model_disagreement_pct"] = pd.to_numeric(out.loc[m, "model_disagreement_pct"], errors="coerce").fillna(0.0)
+            bad = m & (out["model_disagreement_pct"] > dm)
+            if bad.any():
+                # Keep the row for diagnostics, but neutralize aggressive signal.
+                out.loc[bad, "pred_pct"] = 0.0
+                out.loc[bad, "incert_pct"] = out.loc[bad, "incert_pct"] + out.loc[bad, "model_disagreement_pct"]
+
+    for c in ["pred_pct", "incert_pct", "pred_nn_pct", "incert_nn_pct", "pred_lgbm_pct", "incert_lgbm_pct"]:
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors="coerce").replace([np.inf, -np.inf], np.nan)
+
+    out = out.dropna(subset=["pred_pct", "incert_pct"])
+    return out
+
+
+def sanitize_price_volume_matrices(prices: pd.DataFrame, vols: pd.DataFrame):
+    """
+    Remove tickers with clearly unreliable Yahoo series before backtest.
+    This avoids equity explosions caused by split glitches, stale prices or penny-stock jumps.
+    """
+    px = prices.copy().replace([np.inf, -np.inf], np.nan)
+    vv = vols.copy().replace([np.inf, -np.inf], np.nan)
+
+    # Remove penny / quasi-zero prices before return checks.
+    px[px <= float(cfg.min_price_eur)] = np.nan
+
+    ret = px.pct_change(fill_method=None)
+    max_abs_ret = ret.abs().max(axis=0).fillna(np.inf)
+    valid_ratio = px.notna().mean(axis=0).fillna(0.0)
+
+    bad_ret = max_abs_ret > float(cfg.max_abs_daily_ret)
+    bad_missing = valid_ratio < float(cfg.min_price_valid_ratio)
+    bad = bad_ret | bad_missing
+
+    bad_tickers = sorted(list(px.columns[bad]))
+    if bad_tickers:
+        logging.warning(
+            f"[DATA_SANITY] {len(bad_tickers)} tickers retirés des matrices prix/volumes: {bad_tickers[:40]}"
+        )
+
+    keep = [c for c in px.columns if c not in set(bad_tickers)]
+    return px[keep].copy(), vv[keep].copy(), bad_tickers
+
+
+def filter_latest_rankings_investability(dlast: pd.DataFrame) -> pd.DataFrame:
+    """Hard filter for latest ranking exports."""
+    out = dlast.copy()
+
+    if "adv20_eur" in out.columns:
+        out = out[pd.to_numeric(out["adv20_eur"], errors="coerce").fillna(0.0) >= float(cfg.min_adv20_eur_rank)].copy()
+
+    if "Max_DD_%" in out.columns:
+        dd_abs = pd.to_numeric(out["Max_DD_%"], errors="coerce").abs().fillna(999.0)
+        out = out[dd_abs <= float(cfg.max_hist_dd_abs_rank)].copy()
+
+    if "incert_pct" in out.columns:
+        out = out[pd.to_numeric(out["incert_pct"], errors="coerce").fillna(np.inf) > 0].copy()
+
+    return out
+
+# =============================================================================
+# RISK / EXPORTS / BACKTEST
+# =============================================================================
+def risk_metrics_upto(series: pd.Series, cutoff: pd.Timestamp) -> Tuple[float, float]:
+    s = series[series.index <= pd.Timestamp(cutoff)].dropna()
+    r = s.pct_change().dropna()
+
+    if len(r) < 10:
+        return 0.0, 0.0
+
+    sharpe = float((r.mean() / (r.std() + 1e-9)) * math.sqrt(252))
+    peak = s.cummax()
+    dd = (s / peak - 1.0).min() * 100.0
+
+    return round(sharpe, 2), round(float(dd), 2)
+
+
+def p_dd_gt_thr_vector(dd_mu: np.ndarray, dd_sigma: np.ndarray, thr: np.ndarray) -> np.ndarray:
+    dd_sigma = np.maximum(dd_sigma, 1e-12)
+    z = (thr - dd_mu) / dd_sigma
+
+    if SCIPY_OK and _scipy_norm is not None:
+        return 1.0 - _scipy_norm.cdf(z)
+
+    return 0.5 * (1.0 - np.vectorize(math.erf)(z / np.sqrt(2.0)))
+
+
+def robust_clip_series(s: pd.Series, q_lo: float, q_hi: float) -> pd.Series:
+    if s is None or not s.notna().any():
+        return s
+
+    lo = s.quantile(q_lo)
+    hi = s.quantile(q_hi)
+
+    if not (np.isfinite(lo) and np.isfinite(hi) and lo < hi):
+        return s
+
+    return s.clip(lo, hi)
+
+
+def export_rankings_like_before(df_mc: pd.DataFrame, folder: str, market_caps: Dict[str, float], panel_liq: Optional[pd.DataFrame]):
+    df = df_mc.copy()
+    df["date"] = pd.to_datetime(df["date"])
+
+    last_date = df["date"].max()
+    dlast = df[df["date"] == last_date].copy()
+    dlast = dlast[dlast["incert_pct"] > 0].copy()
+
+    dlast["Score_rank"] = dlast["pred_pct"] / (dlast["incert_pct"] + 1e-9)
+    dlast = attach_size_info(dlast, market_caps, panel_liq, asof_date=last_date)
+    dlast = filter_latest_rankings_investability(dlast)
+
+    if dlast.empty:
+        raise RuntimeError("Aucun titre investissable dans le ranking latest après filtres ADV/DD.")
+
+    for H in sorted(dlast["H"].unique()):
+        outH = dlast[dlast["H"] == H].sort_values("Score_rank", ascending=False)
+        outH.to_csv(os.path.join(folder, f"rankings_latest_H{int(H)}.csv"), index=False)
+
+    base_cols = [
+        "date",
+        "ticker",
+        "sector_icb",
+        "Sharpe",
+        "Max_DD_%",
+        "market_cap",
+        "size_bucket",
+    ]
+
+    for c in ["size20_logdv", "adv20_eur"]:
+        if c in dlast.columns:
+            base_cols.append(c)
+
+    wide = dlast[base_cols].drop_duplicates(["date", "ticker"]).copy()
+
+    extra_cols = [
+        "pred_pct",
+        "incert_pct",
+        "Score_rank",
+        "pred_nn_pct",
+        "incert_nn_pct",
+        "pred_lgbm_pct",
+        "incert_lgbm_pct",
+        "model_disagreement_pct",
+        "w_nn",
+        "w_lgbm",
+        "p_dd_gt_thr",
+    ]
+
+    for H in sorted(dlast["H"].unique()):
+        cols = ["date", "ticker"] + [c for c in extra_cols if c in dlast.columns]
+        t = dlast[dlast["H"] == H][cols].copy()
+
+        ren = {}
+        for c in extra_cols:
+            if c in t.columns:
+                ren[c] = f"{c}_H{int(H)}"
+
+        t = t.rename(columns=ren)
+        wide = wide.merge(t, on=["date", "ticker"], how="left")
+
+    wide.to_csv(os.path.join(folder, "rankings_latest_WIDE.csv"), index=False)
+
+    H_main = 252 if 252 in dlast["H"].unique() else int(dlast["H"].max())
+    main = dlast[dlast["H"] == H_main].sort_values("Score_rank", ascending=False)
+    main.to_csv(os.path.join(folder, "rankings_latest.csv"), index=False)
+
+
+def project_to_simplex(v):
+    n = v.shape[0]
+
+    if n == 0:
+        return v
+
+    u = np.sort(v)[::-1]
+    cssv = np.cumsum(u)
+    idx = np.nonzero(u * np.arange(1, n + 1) > (cssv - 1))[0]
+
+    if len(idx) == 0:
+        return np.ones_like(v) / len(v)
+
+    rho = idx[-1]
+    theta = (cssv[rho] - 1) / (rho + 1.0)
+
+    return np.maximum(v - theta, 0.0)
+
+
+def enforce_sector_caps(weights, sectors, cap=0.25, title_cap=0.05):
+    w = np.minimum(weights.copy(), title_cap)
+    df = pd.DataFrame({"w": w, "sec": sectors})
+
+    for _ in range(10):
+        over = df.groupby("sec")["w"].sum() - cap
+        over = over[over > 1e-12]
+
+        if over.empty:
+            break
+
+        for sec, extra in over.items():
+            idx = df.index[df["sec"] == sec]
+            tot = df.loc[idx, "w"].sum()
+
+            if tot <= 0:
+                continue
+
+            df.loc[idx, "w"] *= (1.0 - extra / tot)
+
+    return df["w"].values
+
+
+def qp_min_l2_to_signal(signal, secs, cap_sec, cap_title):
+    s = np.maximum(np.asarray(signal, dtype=float), 0.0)
+
+    if s.sum() <= 0:
+        s = np.ones_like(s)
+
+    w = s / s.sum()
+
+    for _ in range(15):
+        w = enforce_sector_caps(w, secs, cap=cap_sec, title_cap=cap_title)
+        w = project_to_simplex(w)
+
+    return w
+
+
+def make_rebalance_dates(dates: pd.DatetimeIndex, every_n_months: int) -> List[pd.Timestamp]:
+    ds = pd.DatetimeIndex(pd.to_datetime(dates)).sort_values().unique()
+
+    if len(ds) == 0:
+        return []
+
+    month_last = pd.Series(ds).groupby(pd.Series(ds).dt.to_period("M")).max().values
+    month_last = pd.to_datetime(month_last)
+
+    return [pd.Timestamp(dt) for i, dt in enumerate(month_last) if i % max(1, int(every_n_months)) == 0]
+
+
+def stress_scale(stress: float) -> float:
+    if not cfg.backtest_stress_scale:
+        return 1.0
+
+    if stress >= 2.0:
+        return cfg.backtest_stress_scale_2
+
+    if stress >= 1.0:
+        return cfg.backtest_stress_scale_1
+
+    return 1.0
+
+
+def impact_cost_bps(weight_change_abs: float, adv_eur: float) -> float:
+    adv = max(float(adv_eur), float(cfg.impact_min_adv_eur))
+    frac = (cfg.portfolio_notional_eur * weight_change_abs) / adv
+    return float(cfg.impact_k_bps * math.sqrt(max(frac, 0.0)))
+
+
+def run_backtest(scores_by_date, prices, vols, stress_series, out_folder):
+    px = prices.copy().asfreq("B").ffill(limit=3)
+    ret = px.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
+    ret = ret.clip(lower=-0.95, upper=float(cfg.max_abs_daily_ret)).fillna(0.0)
+    vol20 = vols.copy().asfreq("B").ffill(limit=3).rolling(20).mean()
+
+    rebal_dates = sorted(scores_by_date.keys())
+
+    if len(rebal_dates) < 2:
+        return None, {"enabled": True, "status": "not_enough_dates"}
+
+    all_dates = px.index
+
+    if len(all_dates) < 2:
+        return None, {"enabled": True, "status": "not_enough_price_dates"}
+
+    def next_bd(dt):
+        i = all_dates.get_indexer([pd.Timestamp(dt)], method="bfill")[0]
+        if i < 0:
+            i = 0
+        return all_dates[min(i + 1, len(all_dates) - 1)]
+
+    tickers = list(px.columns)
+    col_index = {t: i for i, t in enumerate(tickers)}
+
+    ret_m = ret.values
+    px_m = px.values
+    vol20_m = vol20.values
+
+    equity = 1.0
+    w_prev = np.zeros(len(tickers), dtype=float)
+
+    rows = []
+    holdings_latest = None
+    trades_latest = None
+
+    for k, dt in enumerate(rebal_dates):
+        dt = pd.Timestamp(dt)
+
+        dt_eff = next_bd(dt)
+        dt_end = next_bd(rebal_dates[k + 1]) if k < len(rebal_dates) - 1 else all_dates[-1]
+
+        g = scores_by_date[dt].copy()
+        g["ticker"] = g["ticker"].astype(str).str.upper()
+        g = g[g["ticker"].isin(px.columns)].copy()
+
+        if g.shape[0] < cfg.backtest_min_names:
+            continue
+
+        g = g.sort_values("Score_final_raw", ascending=False).head(cfg.backtest_topK).copy()
+
+        if g.empty:
+            continue
+
+        w_new = np.zeros(len(tickers), dtype=float)
+        idxs = np.array([col_index[t] for t in g["ticker"].values], dtype=int)
+
+        if cfg.backtest_use_qp:
+            svec = np.clip(g["Score_final_raw"].values.astype(float), 0, None) / (g["inc_blend"].values.astype(float) + 1e-6)
+            w_loc = qp_min_l2_to_signal(svec, g["sector_icb"].values, cap_sec=cfg.sector_cap, cap_title=cfg.title_cap)
+            w_new[idxs] = w_loc
+        else:
+            w_new[idxs] = 1.0 / len(idxs)
+
+        stress = float(stress_series.reindex([dt]).ffill().iloc[0]) if stress_series is not None and not stress_series.empty else 0.0
+        w_new = w_new * stress_scale(stress)
+
+        wchg = w_new - w_prev
+        turnover = float(np.sum(np.abs(wchg)))
+
+        cost_fixed = (cfg.backtest_tc_bps / 10000.0) * turnover
+
+        nz = np.where(np.abs(wchg) > 1e-12)[0]
+        impact_bps_total = 0.0
+
+        if len(nz) > 0:
+            dt_eff_i = int(all_dates.get_loc(dt_eff))
+
+            for j in nz:
+                pr = float(px_m[dt_eff_i, j]) if np.isfinite(px_m[dt_eff_i, j]) else np.nan
+                vv = float(vol20_m[dt_eff_i, j]) if np.isfinite(vol20_m[dt_eff_i, j]) else 0.0
+                adv_eur = pr * vv if np.isfinite(pr) else cfg.impact_min_adv_eur
+                impact_bps_total += impact_cost_bps(abs(wchg[j]), adv_eur) * abs(wchg[j])
+
+        cost_impact = impact_bps_total / 10000.0
+        total_cost = cost_fixed + cost_impact
+
+        if k == len(rebal_dates) - 1:
+            holdings_latest = pd.DataFrame({"ticker": tickers, "weight": w_new})
+            holdings_latest = holdings_latest[holdings_latest["weight"].abs() > 1e-6].sort_values("weight", ascending=False)
+
+            trades_latest = pd.DataFrame({
+                "ticker": [tickers[i] for i in nz],
+                "dw": wchg[nz],
+            })
+
+        mask = (all_dates >= dt_eff) & (all_dates < dt_end)
+        idx_period = np.where(mask)[0]
+
+        first = True
+
+        for di in idx_period:
+            pr = float(np.dot(w_new, ret_m[di, :]))
+
+            if first:
+                pr -= total_cost
+                first = False
+
+            equity *= (1.0 + pr)
+
+            rows.append({
+                "date": all_dates[di],
+                "ret": pr,
+                "equity": equity,
+                "turnover": turnover if all_dates[di] == dt_eff else 0.0,
+                "stress": stress,
+                "cost_fixed": cost_fixed if all_dates[di] == dt_eff else 0.0,
+                "cost_impact": cost_impact if all_dates[di] == dt_eff else 0.0,
+            })
+
+        w_prev = w_new.copy()
+
+    eq = pd.DataFrame(rows)
+
+    if eq.empty:
+        return None, {"enabled": True, "status": "equity_empty"}
+
+    eq = eq.set_index("date")
+
+    daily = eq["ret"]
+
+    cagr = float((eq["equity"].iloc[-1]) ** (252 / len(eq)) - 1.0)
+    vol = float(daily.std() * np.sqrt(252))
+    sharpe = float((daily.mean() / (daily.std() + 1e-9)) * np.sqrt(252))
+
+    peak = eq["equity"].cummax()
+    mdd = float((eq["equity"] / peak - 1.0).min())
+    avg_turn = float(eq["turnover"].replace(0, np.nan).mean(skipna=True))
+
+    stats = {
+        "mode": "fund_v16_hybrid",
+        "cagr": cagr,
+        "vol_annual": vol,
+        "sharpe": sharpe,
+        "max_drawdown": mdd,
+        "equity_final": float(eq["equity"].iloc[-1]),
+        "avg_turnover_on_rebalance": avg_turn,
+        "tc_bps": cfg.backtest_tc_bps,
+        "impact_k_bps": cfg.impact_k_bps,
+        "topK": cfg.backtest_topK,
+        "rebalance_every_n_months": cfg.backtest_rebalance_every_n_months,
+    }
+
+    eq.to_csv(os.path.join(out_folder, "backtest_equity.csv"))
+
+    with open(os.path.join(out_folder, "backtest_stats.json"), "w", encoding="utf-8") as f:
+        json.dump(stats, f, indent=2)
+
+    if holdings_latest is not None:
+        holdings_latest.to_csv(os.path.join(out_folder, "holdings_latest.csv"), index=False)
+
+    if trades_latest is not None:
+        trades_latest.to_csv(os.path.join(out_folder, "trades_latest.csv"), index=False)
+
+    return eq, stats
+
+
+def weights_for_dt(stress: float) -> Tuple[float, float, float]:
+    return cfg.final_weights_stress if stress >= 1.0 else cfg.final_weights_normal
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main():
+    print("=== RUN START v16 HYBRID ULTRA ===")
+
+    asof = date.today() - timedelta(days=1) if cfg.freeze_to_yesterday else date.today()
+    start_for_mkt = asof - timedelta(days=365 * cfg.start_years + 100)
+
+    # -------------------------------------------------------------------------
+    # Universe
+    # -------------------------------------------------------------------------
+    tickers = read_tickers(cfg.tickers_csv)
+
+    if cfg.enable_precheck:
+        tickers = precheck_universe(tickers, asof)
+
+        if len(tickers) == 0:
+            raise RuntimeError("Pré-check: aucun ticker valide après filtrage.")
+    else:
+        logging.info("[precheck] désactivé")
+
+    logging.info(f"[universe] {len(tickers)} tickers")
+
+    market_caps = get_market_caps_for_universe(tickers)
+    sectors = get_sectors_for_universe(tickers)
+
+    # -------------------------------------------------------------------------
+    # Market / Panel
+    # -------------------------------------------------------------------------
+    mkt_symbol, mkt_close = load_market_series(start_for_mkt, asof)
+    logging.info(f"[market] using {mkt_symbol}")
+
+    panel_raw, icb_vocab, feat_cols_raw, panel_liq = build_panel(
+        tickers,
+        asof,
+        mkt_close,
+        sectors,
+        mkt_symbol,
+    )
+
+    logging.info(f"[panel_raw] rows={len(panel_raw):,} feats={len(feat_cols_raw)}")
+
+    tick2id = {tk: i for i, tk in enumerate(sorted(panel_raw["ticker"].unique()))}
+    id2tick = {v: k for k, v in tick2id.items()}
+    id2sector = {v: k for k, v in icb_vocab.items()}
+
+    # -------------------------------------------------------------------------
+    # Instant cross-section normalization
+    # -------------------------------------------------------------------------
+    feat_cols_all = [c for c in panel_raw.columns if c not in ("date", "ticker", "close", "sector_icb", "sector_id")]
+    panel = crosssection_norm_instant(panel_raw, feat_cols_all)
+
+    # -------------------------------------------------------------------------
+    # Sequences
+    # -------------------------------------------------------------------------
+    X, Y, Yd, Yg, TID, SID, D, feat_cols = build_sequences(panel, tick2id)
+
+    m_tr, m_va, m_te, train_end, val_end = time_split(D)
+
+    logging.info(f"[split] train_end={train_end.date()} val_end={val_end.date()}")
+    logging.info(f"[dataset] train={m_tr.sum()} val={m_va.sum()} test={m_te.sum()}")
+
+    ds = SeqDataset(X, Y, Yd, Yg, TID, SID, D)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    logging.info(f"[device] {device} | AMP={cfg.use_amp and device.type == 'cuda'}")
+
+    num_workers = 0 if os.name == "nt" else int(cfg.dataloader_num_workers)
+    pin_memory = device.type == "cuda"
+
+    dl_tr = DataLoader(
+        Subset(ds, np.where(m_tr)[0]),
+        batch_size=cfg.batch_size,
+        shuffle=True,
+        collate_fn=collate,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=(num_workers > 0),
+        prefetch_factor=(cfg.prefetch_factor if num_workers > 0 else None),
+    )
+
+    dl_va = DataLoader(
+        Subset(ds, np.where(m_va)[0]),
+        batch_size=cfg.batch_size,
+        shuffle=False,
+        collate_fn=collate,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=(num_workers > 0),
+        prefetch_factor=(cfg.prefetch_factor if num_workers > 0 else None),
+    )
+
+    dl_te = DataLoader(
+        Subset(ds, np.where(m_te)[0]),
+        batch_size=cfg.batch_size,
+        shuffle=False,
+        collate_fn=collate,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=(num_workers > 0),
+        prefetch_factor=(cfg.prefetch_factor if num_workers > 0 else None),
+    )
+
+    # -------------------------------------------------------------------------
+    # NN constructors
+    # -------------------------------------------------------------------------
+    nf = len(feat_cols)
+    nt = len(tick2id)
+    ns = len(icb_vocab)
+    out_dim = len(cfg.horizons)
+    et = cfg.emb_dim_ticker
+    es = cfg.emb_dim_sector
+
+    ctor_gru = lambda: GRUModel(nf, nt, ns, out_dim, cfg.dropout, cfg.hidden1, cfg.hidden2, et, es)
+    ctor_tcn = lambda: TCNModel(nf, nt, ns, out_dim, cfg.dropout, (64, 64, 64), et, es)
+    ctor_tf = lambda: TFModel(nf, nt, ns, out_dim, cfg.dropout, 64, 4, 2, et, es)
+
+    # -------------------------------------------------------------------------
+    # Train NN base models
+    # -------------------------------------------------------------------------
+    base_states = {}
+    base_ic = {}
+
+    for name, ctor in [("gru", ctor_gru), ("tcn", ctor_tcn), ("tf", ctor_tf)]:
+        logging.info(f"=== Train base {name} ===")
+
+        m = ctor().to(device)
+
+        st, ic = train_one(m, dl_tr, dl_va, device, cfg.horizons, cfg.target_h)
+
+        base_states[name] = st
+        base_ic[name] = ic
+
+        del m
+
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    arch_w = softmax_arch_weights(base_ic)
+    ic_nn = float(np.nanmean([v for v in base_ic.values() if np.isfinite(v)])) if any(np.isfinite(list(base_ic.values()))) else float("nan")
+
+    logging.info(f"[IC] base_ic={base_ic}")
+    logging.info(f"[IC] arch_weights={arch_w}")
+    logging.info(f"[IC] nn_aggregate_ic={ic_nn:.4f}")
+
+    # -------------------------------------------------------------------------
+    # Finetune bags
+    # -------------------------------------------------------------------------
+    def finetune_bag(ctor, base_state, seed0, n_bags):
+        bags = []
+
+        for b in range(n_bags):
+            torch.manual_seed(seed0 + 31 * b)
+
+            m = ctor().to(device)
+            m.load_state_dict(base_state, strict=False)
+
+            if cfg.ensemble_finetune_epochs > 0:
+                opt = torch.optim.AdamW(m.parameters(), lr=cfg.ensemble_finetune_lr, weight_decay=cfg.weight_decay)
+
+                lp = weighted_huber(cfg.horizons, cfg.target_h, 1.0)
+                lv = nn.L1Loss()
+                ld = nn.L1Loss()
+                lg = nn.CrossEntropyLoss()
+
+                scaler = GradScaler(enabled=(cfg.use_amp and device.type == "cuda"))
+
+                for _ in range(cfg.ensemble_finetune_epochs):
+                    m.train()
+
+                    for Xb, Yb, TIDb, SIDb, Ydb, Ygb, _ in dl_tr:
+                        Xb = Xb.to(device)
+                        Yb = Yb.to(device)
+                        TIDb = TIDb.to(device)
+                        SIDb = SIDb.to(device)
+                        Ydb = Ydb.to(device)
+                        Ygb = Ygb.to(device)
+
+                        opt.zero_grad(set_to_none=True)
+
+                        with autocast(enabled=(cfg.use_amp and device.type == "cuda")):
+                            Yp, Vp, Dp, Gp = m(Xb, TIDb, SIDb)
+
+                            loss = (
+                                lp(Yp, Yb)
+                                + cfg.mt_lambda_vol * lv(Vp, torch.abs(Yb))
+                                + cfg.mt_lambda_dd * ld(Dp, Ydb)
+                                + cfg.mt_lambda_reg * lg(Gp, Ygb)
+                            )
+
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(opt)
+                        nn.utils.clip_grad_norm_(m.parameters(), cfg.grad_clip)
+                        scaler.step(opt)
+                        scaler.update()
+
+            bags.append({k: v.detach().cpu() for k, v in m.state_dict().items()})
+
+            del m
+
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        return bags
+
+    bags_gru = finetune_bag(ctor_gru, base_states["gru"], SEED + 1000, cfg.ensemble_n_gru)
+    bags_tcn = finetune_bag(ctor_tcn, base_states["tcn"], SEED + 2000, cfg.ensemble_n_tcn)
+    bags_tf = finetune_bag(ctor_tf, base_states["tf"], SEED + 3000, cfg.ensemble_n_tf)
+
+    ensembles = [
+        {"name": "gru", "ctor": ctor_gru, "states": bags_gru},
+        {"name": "tcn", "ctor": ctor_tcn, "states": bags_tcn},
+        {"name": "tf", "ctor": ctor_tf, "states": bags_tf},
+    ]
+
+    # -------------------------------------------------------------------------
+    # LightGBM
+    # -------------------------------------------------------------------------
+    Xtab, tab_cols = make_tabular_from_sequences(
+        X,
+        TID,
+        SID,
+        feat_cols,
+        include_ticker_id=cfg.lgbm_include_ticker_id,
+    )
+
+    models_lgbm_by_H, lgbm_info = train_lgbm_bag_by_horizon(Xtab, Y, D, m_tr, m_va)
+    ic_lgbm = lgbm_info.get("lgbm", float("nan")) if isinstance(lgbm_info, dict) else float("nan")
+
+    # -------------------------------------------------------------------------
+    # Predictions NN
+    # -------------------------------------------------------------------------
+    df_nn = predict_mc_meta_ensemble(
+        ensembles,
+        dl_te,
+        device,
+        cfg.mc_samples,
+        cfg.horizons,
+        id2tick,
+        id2sector,
+        arch_w,
+    )
+
+    if df_nn.empty:
+        raise RuntimeError("Aucune prédiction NN générée.")
+
+    df_nn["date"] = pd.to_datetime(df_nn["date"])
+    df_nn["ticker"] = df_nn["ticker"].astype(str).str.upper()
+
+    # -------------------------------------------------------------------------
+    # Predictions LGBM
+    # -------------------------------------------------------------------------
+    Xtab_te = Xtab[m_te]
+    D_te = D[m_te]
+    TID_te = TID[m_te]
+    SID_te = SID[m_te]
+
+    df_lgbm = predict_lgbm_bag(
+        models_lgbm_by_H,
+        Xtab_te,
+        D_te,
+        TID_te,
+        SID_te,
+        id2tick,
+        id2sector,
+    )
+
+    if not df_lgbm.empty:
+        df_lgbm["date"] = pd.to_datetime(df_lgbm["date"])
+        df_lgbm["ticker"] = df_lgbm["ticker"].astype(str).str.upper()
+
+    # -------------------------------------------------------------------------
+    # Hybrid
+    # -------------------------------------------------------------------------
+    df_mc, hybrid_weights = hybridize_predictions(df_nn, df_lgbm, ic_nn, ic_lgbm)
+    df_mc = apply_prediction_safety(df_mc)
+    df_mc["date"] = pd.to_datetime(df_mc["date"])
+    df_mc["ticker"] = df_mc["ticker"].astype(str).str.upper()
+
+    logging.info(f"[HYBRID] ic_nn={ic_nn:.4f} ic_lgbm={ic_lgbm:.4f} weights={hybrid_weights}")
+
+    # -------------------------------------------------------------------------
+    # Prices / stress
+    # -------------------------------------------------------------------------
+    end_px = df_mc["date"].max().date()
+    start_px = end_px - timedelta(days=365 * cfg.start_years + 20)
+
+    batch_px = load_ohlcv_yf_batch_chunked(tickers, start_px, end_px)
+
+    px = {}
+    volm = {}
+
+    for tk, dfp in batch_px.items():
+        if dfp is None or dfp.empty:
+            continue
+
+        px[tk] = dfp["Close"].asfreq("B").ffill(limit=3)
+        volm[tk] = dfp["Volume"].asfreq("B").ffill(limit=3)
+
+    prices = pd.DataFrame(px).sort_index().asfreq("B").ffill(limit=3)
+    vols = pd.DataFrame(volm).sort_index().asfreq("B").ffill(limit=3)
+
+    prices, vols, bad_price_tickers = sanitize_price_volume_matrices(prices, vols)
+
+    if prices.empty:
+        raise RuntimeError("Matrice de prix vide après DATA_SANITY.")
+
+    stress_series = compute_stress_block(prices.index, mkt_symbol)["STRESS_SCORE"]
+
+    # -------------------------------------------------------------------------
+    # Risk metrics
+    # -------------------------------------------------------------------------
+    sharpe_map = {}
+    maxdd_map = {}
+
+    for tk in prices.columns:
+        sh, dd = risk_metrics_upto(prices[tk].dropna(), train_end)
+        sharpe_map[tk] = sh
+        maxdd_map[tk] = dd
+
+    df_mc["Sharpe"] = df_mc["ticker"].map(sharpe_map).fillna(0.0)
+    df_mc["Max_DD_%"] = df_mc["ticker"].map(maxdd_map).fillna(0.0).astype(float)
+    df_mc["Max_DD_abs"] = df_mc["Max_DD_%"].abs()
+
+    # -------------------------------------------------------------------------
+    # DD probability
+    # -------------------------------------------------------------------------
+    thr = df_mc["H"].map(cfg.dd_threshold_for_prob_byH).fillna(0.08).values.astype(float)
+
+    df_mc["p_dd_gt_thr"] = p_dd_gt_thr_vector(
+        df_mc["dd_mu"].values.astype(float),
+        df_mc["dd_sigma"].values.astype(float),
+        thr,
+    )
+
+    # -------------------------------------------------------------------------
+    # Output folder
+    # -------------------------------------------------------------------------
+    ts = datetime.now().strftime("%Y%m%d_%H%M")
+
+    folder = os.path.join(
+        cfg.output_dir,
+        f"RAPPORT_FUND_PEA_V16_HYBRID_{ts}",
+    )
+
+    os.makedirs(folder, exist_ok=True)
+
+    df_nn.to_csv(os.path.join(folder, "predictions_test_df_mc.csv"), index=False)
+    df_mc.to_csv(os.path.join(folder, "predictions_test_df_hybrid.csv"), index=False)
+
+    export_rankings_like_before(df_mc, folder, market_caps=market_caps, panel_liq=panel_liq)
+
+    # -------------------------------------------------------------------------
+    # Scoring for backtest
+    # -------------------------------------------------------------------------
+    def compute_score_for_rebal(dt: pd.Timestamp) -> pd.DataFrame:
+        dt = pd.Timestamp(dt)
+
+        avail = np.array(sorted(pd.to_datetime(df_mc["date"].unique())))
+        avail = avail[avail <= dt]
+
+        if len(avail) == 0:
+            return pd.DataFrame()
+
+        use_dt = pd.Timestamp(avail.max())
+        dsub = df_mc[df_mc["date"] == use_dt].copy()
+
+        if dsub.empty:
+            return pd.DataFrame()
+
+        stress = float(stress_series.reindex([dt]).ffill().iloc[0]) if stress_series is not None and not stress_series.empty else 0.0
+
+        w60, w120, w252 = weights_for_dt(stress)
+
+        def pick(H):
+            t = dsub[dsub["H"] == H][["ticker", "sector_icb", "pred_pct", "incert_pct"]].copy()
+            return t.rename(columns={"pred_pct": f"p{H}", "incert_pct": f"i{H}"})
+
+        A = pick(60)
+        B = pick(120)
+        C = pick(252)
+
+        if A.empty or B.empty or C.empty:
+            return pd.DataFrame()
+
+        F = A.merge(B, on=["ticker", "sector_icb"])
+        F = F.merge(C, on=["ticker", "sector_icb"])
+
+        F["pred_blend"] = w60 * F["p60"] + w120 * F["p120"] + w252 * F["p252"]
+        F["inc_blend"] = w60 * F["i60"] + w120 * F["i120"] + w252 * F["i252"]
+
+        F = F[F["pred_blend"] > 0].copy()
+
+        if F.empty:
+            return pd.DataFrame()
+
+        pl = panel_liq.copy()
+        pl["date"] = pd.to_datetime(pl["date"])
+        snap_dt = pl.loc[pl["date"] <= dt, "date"].max()
+
+        if pd.notna(snap_dt):
+            snap = pl[pl["date"] == pd.Timestamp(snap_dt)].copy()
+
+            if "size20_logdv" in snap.columns and not snap.empty:
+                thr_liq = snap["size20_logdv"].quantile(cfg.liquidity_quantile_exclude)
+
+                liquid = set(
+                    snap[snap["size20_logdv"] >= thr_liq]["ticker"].astype(str).str.upper().values
+                )
+
+                F["ticker"] = F["ticker"].astype(str).str.upper()
+                F = F[F["ticker"].isin(liquid)].copy()
+
+            # Hard ADV filter: quantile alone is not enough on illiquid universes.
+            cols_liq = ["ticker"]
+            for c in ["adv20_eur", "size20_logdv"]:
+                if c in snap.columns:
+                    cols_liq.append(c)
+            snap2 = snap[cols_liq].drop_duplicates("ticker").copy()
+            snap2["ticker"] = snap2["ticker"].astype(str).str.upper()
+            F["ticker"] = F["ticker"].astype(str).str.upper()
+            F = F.merge(snap2, on="ticker", how="left")
+            if "adv20_eur" in F.columns:
+                F = F[pd.to_numeric(F["adv20_eur"], errors="coerce").fillna(0.0) >= float(cfg.min_adv20_eur_backtest)].copy()
+
+        if F.empty:
+            return pd.DataFrame()
+
+        cutoff = dt if cfg.risk_metrics_mode == "upto_dt" else train_end
+
+        sh_map = {}
+        dd_map = {}
+
+        for tk in F["ticker"].unique():
+            if tk in prices.columns:
+                sh, dd = risk_metrics_upto(prices[tk].dropna(), cutoff)
+                sh_map[tk] = sh
+                dd_map[tk] = abs(dd)
+            else:
+                sh_map[tk] = 0.0
+                dd_map[tk] = 0.0
+
+        F["Sharpe"] = F["ticker"].map(sh_map).fillna(0.0)
+        F["Max_DD_abs"] = F["ticker"].map(dd_map).fillna(999.0)
+
+        # Exclude destroyed / almost-bankrupt historical profiles from portfolio construction.
+        F = F[F["Max_DD_abs"].fillna(999.0) <= float(cfg.max_hist_dd_abs_backtest)].copy()
+        if F.empty:
+            return pd.DataFrame()
+
+        # Hard safety before z-score and convex amplification.
+        F["pred_blend"] = pd.to_numeric(F["pred_blend"], errors="coerce").clip(-cfg.pred_clip_pct_H252, cfg.pred_clip_pct_H252)
+        F["inc_blend"] = pd.to_numeric(F["inc_blend"], errors="coerce").clip(lower=cfg.min_incert_pct_H60, upper=cfg.pred_clip_pct_H252 * 2)
+        F = F.dropna(subset=["pred_blend", "inc_blend"])
+        if F.empty:
+            return pd.DataFrame()
+
+        for c in ["pred_blend", "inc_blend", "Sharpe", "Max_DD_abs"]:
+            F[c] = robust_clip_series(F[c], cfg.clip_q_lo, cfg.clip_q_hi)
+
+        for c in ["pred_blend", "inc_blend", "Sharpe", "Max_DD_abs"]:
+            F[f"z_{c}"] = (F[c] - F[c].mean()) / (F[c].std() + 1e-9)
+
+        score = (
+            cfg.alpha_k_pred * F["z_pred_blend"]
+            - cfg.alpha_k_incert * F["z_inc_blend"]
+            + cfg.alpha_k_sharpe * F["z_Sharpe"]
+            - cfg.alpha_k_dd * F["z_Max_DD_abs"]
+        )
+
+        amp_base = np.minimum(np.abs(F["pred_blend"]), cfg.pred_clip_pct_H252)
+        amp = np.sign(F["pred_blend"]) * np.power(amp_base + 1e-6, cfg.alpha_convex_pow)
+
+        F["Score_final_raw"] = score * amp
+        F["Score_final_raw"] = pd.to_numeric(F["Score_final_raw"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        F = F.dropna(subset=["Score_final_raw"])
+        F["date"] = dt
+
+        return F[["date", "ticker", "sector_icb", "Score_final_raw", "inc_blend", "pred_blend"]].copy()
+
+    rebals = make_rebalance_dates(
+        pd.DatetimeIndex(df_mc["date"].unique()),
+        cfg.backtest_rebalance_every_n_months,
+    )
+
+    scores_by_date = {}
+
+    for dt in rebals:
+        sc = compute_score_for_rebal(dt)
+
+        if not sc.empty:
+            scores_by_date[pd.Timestamp(dt)] = sc
+
+    bt_stats = {"enabled": cfg.backtest_enabled, "status": "skipped"}
+
+    if cfg.backtest_enabled and len(scores_by_date) >= 2:
+        _, bt_stats = run_backtest(scores_by_date, prices, vols, stress_series, folder)
+
+        logging.info(
+            f"[BACKTEST] sharpe={bt_stats.get('sharpe', float('nan')):.2f} "
+            f"mdd={bt_stats.get('max_drawdown', 0):.2%} "
+            f"eq={bt_stats.get('equity_final', 1):.3f}"
+        )
+
+    # -------------------------------------------------------------------------
+    # Summary
+    # -------------------------------------------------------------------------
+    summary = {
+        "version": "v16_hybrid_nn_lgbm_ultra",
+        "device": str(device),
+        "amp_enabled": bool(cfg.use_amp and device.type == "cuda"),
+        "numba_enabled": bool(NUMBA_OK),
+        "scipy_enabled": bool(SCIPY_OK),
+        "lightgbm_enabled": bool(LGBM_OK and cfg.enable_lgbm),
+        "normalization": "instant_cross_section_daily_zscore",
+        "split": {
+            "train_end": str(train_end.date()),
+            "val_end": str(val_end.date()),
+        },
+        "base_ic_nn": base_ic,
+        "arch_weights_nn": arch_w,
+        "ic_nn_aggregate": ic_nn,
+        "ic_lgbm_target": ic_lgbm,
+        "ic_lgbm_by_H": lgbm_info.get("lgbm_by_H", {}) if isinstance(lgbm_info, dict) else {},
+        "hybrid_weights": hybrid_weights,
+        "hybrid_diagnostics": {
+            "avg_model_disagreement_pct": float(df_mc["model_disagreement_pct"].mean()) if "model_disagreement_pct" in df_mc.columns else None,
+            "median_model_disagreement_pct": float(df_mc["model_disagreement_pct"].median()) if "model_disagreement_pct" in df_mc.columns else None,
+            "p90_model_disagreement_pct": float(df_mc["model_disagreement_pct"].quantile(0.90)) if "model_disagreement_pct" in df_mc.columns else None,
+            "avg_w_nn": float(df_mc["w_nn"].mean()) if "w_nn" in df_mc.columns else None,
+            "avg_w_lgbm": float(df_mc["w_lgbm"].mean()) if "w_lgbm" in df_mc.columns else None,
+            "bad_price_tickers_removed_count": len(bad_price_tickers) if "bad_price_tickers" in locals() else 0,
+            "bad_price_tickers_removed_sample": bad_price_tickers[:50] if "bad_price_tickers" in locals() else [],
+        },
+        "universe_size": len(tickers),
+        "feature_count_sequence": len(feat_cols),
+        "feature_count_lgbm": len(tab_cols),
+        "backtest": bt_stats,
+        "size": {
+            "cap_small_max": cfg.cap_small_max,
+            "cap_mid_max": cfg.cap_mid_max,
+            "fallback_quantiles": [cfg.size_q_small, cfg.size_q_mid],
+        },
+        "outputs": {
+            "predictions_nn": "predictions_test_df_mc.csv",
+            "predictions_hybrid": "predictions_test_df_hybrid.csv",
+            "rankings_main": "rankings_latest.csv",
+            "rankings_wide": "rankings_latest_WIDE.csv",
+            "holdings": "holdings_latest.csv",
+            "trades": "trades_latest.csv",
+            "backtest_equity": "backtest_equity.csv",
+            "backtest_stats": "backtest_stats.json",
+            "summary": "summary.json",
+        },
+        "methodological_warnings": {
+            "survivorship_bias": "Yahoo/static current universe does not provide point-in-time membership.",
+            "walk_forward": "This script uses static temporal split. Full walk-forward would require repeated retraining.",
+        },
+    }
+
+    with open(os.path.join(folder, "summary.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+    # -------------------------------------------------------------------------
+    # Integrity checks
+    # -------------------------------------------------------------------------
+    required = [
+        "predictions_test_df_mc.csv",
+        "predictions_test_df_hybrid.csv",
+        "rankings_latest.csv",
+        "rankings_latest_WIDE.csv",
+        "summary.json",
+    ]
+
+    for H in cfg.horizons:
+        required.append(f"rankings_latest_H{int(H)}.csv")
+
+    if cfg.backtest_enabled and len(scores_by_date) >= 2:
+        required.extend(["backtest_equity.csv", "backtest_stats.json"])
+
+    missing = [r for r in required if not os.path.exists(os.path.join(folder, r))]
+
+    if missing:
+        raise RuntimeError(f"Artefacts manquants: {missing}")
+
+    logging.info(f"✅ DONE — outputs in {folder}")
+    print(f"=== RUN END v16 HYBRID ULTRA — folder: {folder} ===")
+
+
+# =============================================================================
+# ENTRYPOINT
+# =============================================================================
+if __name__ == "__main__":
+    main()
